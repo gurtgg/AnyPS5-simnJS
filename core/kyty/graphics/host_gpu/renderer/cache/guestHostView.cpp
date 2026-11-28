@@ -163,17 +163,25 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 		if (next != m_holes.end() && next->first == guest) next = m_holes.erase(next);
 		if (next != m_holes.begin()) {
 			const auto before = std::prev(next);
-			if (before->second.end == guest && before->second.host + (guest - before->first) == hole.host) {
+			const bool same_backing = before->second.host == nullptr
+			                              ? hole.host == nullptr
+			                              : hole.host != nullptr && before->second.host + (guest - before->first) == hole.host;
+			if (before->second.end == guest && same_backing) {
 				stamp(hole, before->second);
 				hole.host = before->second.host;
 				guest     = before->first;
 				m_holes.erase(before);
 			}
 		}
-		if (next != m_holes.end() && next->first == hole.end && hole.host + (hole.end - guest) == next->second.host) {
-			stamp(hole, next->second);
-			hole.end = next->second.end;
-			m_holes.erase(next);
+		if (next != m_holes.end()) {
+			const bool same_backing = hole.host == nullptr
+			                              ? next->second.host == nullptr
+			                              : next->second.host != nullptr && hole.host + (hole.end - guest) == next->second.host;
+			if (next->first == hole.end && same_backing) {
+				stamp(hole, next->second);
+				hole.end = next->second.end;
+				m_holes.erase(next);
+			}
 		}
 		m_holes.emplace(guest, hole);
 	}
@@ -188,7 +196,10 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end) {
 		const auto hole  = at->second;
 		if (guest < begin) kept.emplace_back(guest, Hole {.end = begin, .host = hole.host, .blocks = hole.blocks, .epoch = hole.epoch});
 		if (hole.end > end) {
-			kept.emplace_back(end, Hole {.end = hole.end, .host = hole.host + (end - guest), .blocks = hole.blocks, .epoch = hole.epoch});
+			kept.emplace_back(end, Hole {.end = hole.end,
+			                             .host = hole.host != nullptr ? hole.host + (end - guest) : nullptr,
+			                             .blocks = hole.blocks,
+			                             .epoch = hole.epoch});
 		}
 		at = m_holes.erase(at);
 	}
@@ -333,6 +344,12 @@ void GuestHostView::Import(uint64_t vaddr, uint64_t size) {
 			run_bytes = PageSize;
 		}
 		if (run != nullptr) ImportPopulated(run, run_guest, run_bytes, made, holes);
+		std::vector<std::pair<uint64_t, uint64_t>> zero_runs;
+		if (LibKernel::Memory::TryGetZeroRuns(begin, end - begin, zero_runs)) {
+			for (const auto& [zstart, zbytes]: zero_runs) {
+				holes.push_back({.guest = zstart, .end = zstart + zbytes, .host = nullptr});
+			}
+		}
 	}
 	if (made.empty() && holes.empty()) return;
 	std::lock_guard lock(m_mutex);
@@ -353,6 +370,7 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 		auto            at = m_holes.upper_bound(vaddr);
 		if (at != m_holes.begin() && std::prev(at)->second.end > vaddr) --at;
 		for (; at != m_holes.end() && at->first < end; ++at) {
+			if (at->second.host == nullptr) continue;
 			if (blocks != 0 && at->second.blocks == blocks && at->second.epoch == epoch) continue;
 			stale.emplace_back(*at);
 		}
@@ -411,8 +429,12 @@ void GuestHostView::Claim(uint64_t vaddr, uint64_t size) {
 		const auto begin = std::max(guest, first);
 		const auto end   = std::min(hole.end, last);
 		if (guest < begin) holes.push_back({.guest = guest, .end = begin, .host = hole.host});
-		ImportRun(hole.host + (begin - guest), begin, end - begin, made);
-		if (end < hole.end) holes.push_back({.guest = end, .end = hole.end, .host = hole.host + (end - guest)});
+		if (hole.host != nullptr) ImportRun(hole.host + (begin - guest), begin, end - begin, made);
+		if (end < hole.end) {
+			holes.push_back({.guest = end,
+			                 .end = hole.end,
+			                 .host = hole.host != nullptr ? hole.host + (end - guest) : nullptr});
+		}
 	}
 	{
 		std::lock_guard lock(m_mutex);

@@ -159,6 +159,13 @@ static void NotePrivate(const void* addr, std::size_t len) {
     NoteView(address, len, DirectMemoryViewPrivate);
 }
 
+static void NoteZero(const void* addr, std::size_t len) {
+    const auto address = reinterpret_cast<std::uintptr_t>(addr);
+    if (!InGuestFile(address, len)) return;
+    DiscardGuestFile(address, len);
+    NoteView(address, len, DirectMemoryViewZero);
+}
+
 static void NoteUnmapped(const void* addr, std::size_t len) {
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
     if (!InGuestFile(address, len)) return;
@@ -1605,7 +1612,7 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
 #endif
                 GuestArena::GuestArenaMapZero_nid_postfix(addr, len);
 #if defined(ANYPS5_KYTY)
-                NotePrivate(addr, len);
+                NoteZero(addr, len);
 #endif
             } else {
 #if defined(ANYPS5_KYTY)
@@ -2107,7 +2114,7 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
         if (zero) {
             GuestArena::GuestArenaMapZero_nid_postfix(mapped, len);
 #if defined(ANYPS5_KYTY)
-            NotePrivate(mapped, len);
+            NoteZero(mapped, len);
 #endif
         }
 #endif

@@ -70,6 +70,7 @@ void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpu_entries, 
 inline constexpr std::uint64_t DirectMemoryViewUnmapped = ~std::uint64_t{0};
 inline constexpr std::uint64_t DirectMemoryViewPrivate = ~std::uint64_t{0} - 1;
 inline constexpr std::uint64_t DirectMemoryViewReplacing = ~std::uint64_t{0} - 2;
+inline constexpr std::uint64_t DirectMemoryViewZero = ~std::uint64_t{0} - 3;
 
 extern "C" {
 using DirectMemoryMapAdmission = bool (*)(std::uintptr_t address, std::size_t bytes);

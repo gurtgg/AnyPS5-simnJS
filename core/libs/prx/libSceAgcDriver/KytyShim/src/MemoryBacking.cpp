@@ -56,6 +56,7 @@ constexpr uint64_t PageMask = PageSize - 1u;
 constexpr uint64_t BucketPages = uint64_t {1} << 16u;
 constexpr uint64_t BucketCount = ((kExtendedMemoryBase + kExtendedMemorySize) >> PageBits) / BucketPages;
 constexpr uint32_t PrivateEntry = ~uint32_t {0};
+constexpr uint32_t ZeroEntry = ~uint32_t {0} - 1u;
 constexpr uint64_t HostPageSize = 0x1000;
 constexpr uint64_t HostPageMask = HostPageSize - 1u;
 constexpr size_t ProbeBatch = 512;
@@ -107,7 +108,7 @@ public:
 
 	[[nodiscard]] uint32_t LoadBacking(uint64_t page) const {
 		const auto entry = Load(page);
-		return entry == PrivateEntry ? 0 : entry;
+		return entry == PrivateEntry || entry == ZeroEntry ? 0 : entry;
 	}
 
 	[[nodiscard]] bool AllBacked(uint64_t first, uint64_t end) const {
@@ -145,7 +146,7 @@ public:
 			const auto stop = std::min(end, (page | uint64_t {63}) + 1);
 			const auto mask = PageMaskForWord(page, stop);
 			auto& bits = bucket->backed[(page % BucketPages) / 64];
-			const bool backed = first != 0 && first != PrivateEntry;
+			const bool backed = first != 0 && first != PrivateEntry && first != ZeroEntry;
 			if (!backed) bits.fetch_and(~mask, std::memory_order_acq_rel);
 			for (; page < stop; ++page) {
 				bucket->pages[page % BucketPages].store(entry, std::memory_order_relaxed);
@@ -692,12 +693,20 @@ void CopyGuestPages(uint64_t start, uint8_t* destination, uint64_t bytes) {
 	const auto& pages = Pages();
 	const auto end = start + bytes;
 	for (auto cursor = start; cursor < end;) {
-		const bool reported = pages.Load(cursor >> PageBits) == PrivateEntry;
+		const auto entry = pages.Load(cursor >> PageBits);
 		auto stop = std::min(end, (cursor | PageMask) + 1u);
-		while (stop < end && (pages.Load(stop >> PageBits) == PrivateEntry) == reported) stop = std::min(end, stop + PageSize);
-		if (reported) {
+		if (entry == ZeroEntry) {
+			while (stop < end && pages.Load(stop >> PageBits) == ZeroEntry) stop = std::min(end, stop + PageSize);
+			std::memset(destination + (cursor - start), 0, stop - cursor);
+		} else if (entry == PrivateEntry) {
+			while (stop < end && pages.Load(stop >> PageBits) == PrivateEntry) stop = std::min(end, stop + PageSize);
 			std::memcpy(destination + (cursor - start), reinterpret_cast<const void*>(cursor), stop - cursor);
 		} else {
+			while (stop < end) {
+				const auto next = pages.Load(stop >> PageBits);
+				if (next == PrivateEntry || next == ZeroEntry) break;
+				stop = std::min(end, stop + PageSize);
+			}
 			CopyUnreported(cursor, destination + (cursor - start), stop - cursor);
 		}
 		cursor = stop;
@@ -766,10 +775,10 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 		GuestArena::GuestArenaNoteHostProtection_nid_no_patch(address, bytes, true);
 		return;
 	}
-	uint32_t first = PrivateEntry;
+	uint32_t first = offset == DirectMemoryViewZero ? ZeroEntry : PrivateEntry;
 	bool step = false;
-	if (offset != DirectMemoryViewPrivate) {
-		if ((offset & PageMask) != 0 || (offset >> PageBits) + (bytes >> PageBits) >= PrivateEntry) {
+	if (offset != DirectMemoryViewPrivate && offset != DirectMemoryViewZero) {
+		if ((offset & PageMask) != 0 || (offset >> PageBits) + (bytes >> PageBits) >= ZeroEntry) {
 			Shim::Fail("KytyShim memory: libkernel reported view offset 0x%016" PRIx64 " for 0x%016" PRIx64 "+0x%zx\n", offset, static_cast<uint64_t>(address), bytes);
 		}
 		first = static_cast<uint32_t>(offset >> PageBits) + 1u;
@@ -882,7 +891,7 @@ bool OverlapsPrivate(uint64_t vaddr, uint64_t size) {
 	const auto end = vaddr + size;
 	for (auto page = vaddr & ~PageMask; page < end; page += PageSize) {
 		const auto entry = pages.Load(page >> PageBits);
-		if (entry == PrivateEntry) return true;
+		if (entry == PrivateEntry || entry == ZeroEntry) return true;
 		if (entry == 0 && AnyUnreportedMapped(std::max(page, vaddr & ~HostPageMask), std::min(page + PageSize, (end + HostPageMask) & ~HostPageMask))) return true;
 	}
 	return false;
@@ -1074,6 +1083,27 @@ bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std:
 #endif
 }
 
+bool TryGetZeroRuns(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
+	runs.clear();
+	if (!ValidRange(vaddr, size) || !Shim::ViewEnabled()) return false;
+	const auto& pages = Pages();
+	const auto end = vaddr + size;
+	for (auto page = vaddr & ~PageMask; page < end;) {
+		if (pages.Load(page >> PageBits) != ZeroEntry) {
+			page += PageSize;
+			continue;
+		}
+		const auto start = std::max(page, vaddr);
+		auto stop = std::min(end, page + PageSize);
+		while (stop < end && pages.Load(stop >> PageBits) == ZeroEntry) {
+			stop = std::min(end, stop + PageSize);
+		}
+		runs.emplace_back(start, stop - start);
+		page = (stop + PageMask) & ~PageMask;
+	}
+	return !runs.empty();
+}
+
 uint64_t BackingFileBlocks() {
 #ifdef _WIN32
 	return 0;
@@ -1103,7 +1133,7 @@ BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
 	for (auto page = vaddr >> PageBits; page <= (vaddr + size - 1u) >> PageBits; ++page) {
 		const auto entry = pages.Load(page);
 		if (entry == 0) return BackingShare::Unmapped;
-		if (entry == PrivateEntry) return BackingShare::Private;
+		if (entry == PrivateEntry || entry == ZeroEntry) return BackingShare::Private;
 		const auto word = shares.Load(entry);
 		if ((word & ShareTable::CountMask) != 1u) return BackingShare::Aliased;
 		mixed = (mixed ^ ((uint64_t {entry} << 32u) | word)) * 0x100000001b3ull;
