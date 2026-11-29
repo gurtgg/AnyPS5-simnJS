@@ -2830,10 +2830,18 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 		const auto index = static_cast<uint32_t>(shape.images.size());
 		auto& view = shape.images.emplace_back();
 		if (table) {
-			view.table = 0;
-			view.table_capacity = ImageTableCapacity(0);
-			view.table_entry_mask = plan.descriptor_sources[table_source].indirect_descriptor->table_mask >> 5u;
-			view.skip_degamma = image.skip_degamma;
+#if defined(ANYPS5_KYTY)
+			if (image.dimension != Decoder::ImageDimension::Unknown) {
+				view.indirect_root = index;
+				view.heap          = true;
+			} else
+#endif
+			{
+				view.table            = 0;
+				view.table_capacity   = ImageTableCapacity(0);
+				view.table_entry_mask = plan.descriptor_sources[table_source].indirect_descriptor->table_mask >> 5u;
+				view.skip_degamma     = image.skip_degamma;
+			}
 		} else if (image.source < plan.descriptor_sources.size() &&
 		           plan.descriptor_sources[image.source].indirect_descriptor &&
 		           GenericHeapSource(plan, image.source)) {
@@ -2849,10 +2857,11 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 		}
 		view.dimension = image.dimension == Decoder::ImageDimension::Unknown ? Decoder::ImageDimension::Dim2D : image.dimension;
 		view.numeric_class = image.atomic ? Prospero::TextureNumericClass::Uint : Prospero::TextureNumericClass::Float;
-		view.cube = view.heap ? false : image.cube;
+		view.cube = view.heap && !table ? false : image.cube;
 	}
 	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
 		if (shape.images[i].heap) {
+			if (plan.info.images[i].source == table_source && table_source != UINT32_MAX) continue;
 			for (const auto kind: GenericHeapKinds(plan.info.images[i])) {
 				auto child          = shape.images[i];
 				child.numeric_class = static_cast<Prospero::TextureNumericClass>((kind - 1u) / 2u);
@@ -2867,20 +2876,6 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 		child.indirect_search_iterations = 0;
 		for (uint32_t view = 1; view < GenericSelectedImageViews; ++view) shape.images.push_back(child);
 	}
-	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
-		const auto& resource = plan.info.images[i];
-		if (resource.depth_compare || resource.atomic || shape.images[i].table_capacity != 0u ||
-		    shape.images[i].indirect_search_iterations != 0u || shape.images[i].heap)
-			continue;
-		shape.images[i].indirect_root = i;
-		auto view = shape.images[i];
-		view.numeric_class = Prospero::TextureNumericClass::Uint;
-		shape.images.push_back(view);
-		if (resource.resource_class == ImageResourceClass::Sampled) {
-			view.numeric_class = Prospero::TextureNumericClass::Sint;
-			shape.images.push_back(view);
-		}
-	}
 	shape.samplers.resize(plan.info.samplers.size());
 	for (uint32_t i = 0; i < plan.info.samplers.size(); ++i) {
 		if (!SelectedSource(plan, plan.info.samplers[i].source)) continue;
@@ -2894,6 +2889,28 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 		if (shape.samplers[i].indirect_search_iterations == 0u) continue;
 		for (uint32_t sampler = 1; sampler < GenericSelectedSamplers; ++sampler)
 			shape.samplers.push_back({.indirect_root = i});
+	}
+#if defined(ANYPS5_KYTY)
+	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
+		if (!shape.images[i].heap || plan.info.images[i].source != table_source || table_source == UINT32_MAX) continue;
+		shape.images[i].indirect_mapping_offset = flattened;
+		flattened += 3u;
+		shape.images.push_back(shape.images[i]);
+	}
+#endif
+	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
+		const auto& resource = plan.info.images[i];
+		if (resource.depth_compare || resource.atomic || shape.images[i].table_capacity != 0u ||
+		    shape.images[i].indirect_search_iterations != 0u || shape.images[i].heap)
+			continue;
+		shape.images[i].indirect_root = i;
+		auto view = shape.images[i];
+		view.numeric_class = Prospero::TextureNumericClass::Uint;
+		shape.images.push_back(view);
+		if (resource.resource_class == ImageResourceClass::Sampled) {
+			view.numeric_class = Prospero::TextureNumericClass::Sint;
+			shape.images.push_back(view);
+		}
 	}
 	return true;
 }
@@ -3445,7 +3462,11 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 	snapshot.image_tables.clear();
 	std::vector<uint32_t> table_mappings;
 #if defined(ANYPS5_KYTY)
-	std::vector<uint32_t> deferred_tables;
+	struct DeferredTable {
+		uint32_t index  = 0;
+		bool     active = false;
+	};
+	std::vector<DeferredTable> deferred_tables;
 #endif
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
 		const auto& image = program.info.images[i];
@@ -3472,11 +3493,19 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 		}
 		if (source->indirect_descriptor.has_value()) {
 			snapshot.images[i] = {.dword_count = 8u};
+			const auto& indirect = *source->indirect_descriptor;
+			const bool active = WalkedActive(program, image.source) && WalkedImageActive(program, active_view);
+#if defined(ANYPS5_KYTY)
+			if (indirect.table_array) {
+				deferred_tables.push_back({i, active});
+				continue;
+			}
+#endif
 			const auto fixed = fixed_layout != nullptr
 			                       ? GenericCandidates(std::span(fixed_layout->images), i) : FixedCandidates {};
 			const auto fixed_heap = fixed_layout != nullptr ? GenericHeapViews(std::span(fixed_layout->images), i)
 			                                                : FixedHeap {};
-			if (!WalkedActive(program, image.source) || !WalkedImageActive(program, active_view)) {
+			if (!active) {
 				if (fixed.keys != 0u)
 					AppendIdleCandidates(snapshot.flattened_srt, snapshot.images, specialization.images, i, 8u, fixed);
 				if (!fixed_heap.views.empty()) {
@@ -3486,18 +3515,13 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 				}
 				continue;
 			}
-			const auto& indirect = *source->indirect_descriptor;
 			if (indirect.table_array) {
-#if defined(ANYPS5_KYTY)
-				deferred_tables.push_back(i);
-#else
 				DescriptorValue table;
 				if (!WalkedDescriptor(program, indirect.table_source, table) ||
 				    !MaterializeImageTable(program, indirect, table, i, observed, snapshot,
 				                           specialization, previous_tables, table_mappings)) {
 					return false;
 				}
-#endif
 				continue;
 			}
 			const bool bounded_table = IsBoundedDescriptorTable(program, indirect);
@@ -3573,7 +3597,17 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 		}
 	}
 #if defined(ANYPS5_KYTY)
-	for (const auto i: deferred_tables) {
+	for (const auto [i, active]: deferred_tables) {
+		const bool fixed_table_heap = fixed_layout != nullptr && i < views.size() && views[i].heap;
+		if (!active) {
+			if (fixed_table_heap) {
+				ImageHeapView idle;
+				if (runtime.image_heap == nullptr || !runtime.image_heap->NullSlots(idle)) return false;
+				AppendFixedHeap(snapshot.flattened_srt, snapshot.images, specialization.images, i,
+				                GenericHeapViews(std::span(fixed_layout->images), i), idle);
+			}
+			continue;
+		}
 		const auto&     indirect = *Source(program, program.info.images[i].source)->indirect_descriptor;
 		DescriptorValue table;
 		if (!WalkedDescriptor(program, indirect.table_source, table)) {
@@ -3586,7 +3620,9 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 			captured = original->image_tables[natural->images[i].table].get();
 		}
 		if (!use_table) {
+			if (fixed_table_heap && runtime.image_heap == nullptr) return false;
 			if (MaterializeImageTableHeap(program, indirect, table, i, observed, snapshot, specialization, captured)) continue;
+			if (fixed_table_heap) return false;
 			if (unavailable_heap != nullptr && i < views.size() && views[i].heap) {
 				*unavailable_heap = i;
 				return false;

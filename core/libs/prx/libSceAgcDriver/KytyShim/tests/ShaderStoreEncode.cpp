@@ -644,6 +644,87 @@ void GenericScalarTableHeap() {
     Require(!BindGenericGraphics(plan, snapshot, fewer, shape), "a missing heap view was bound");
 }
 
+void GenericTableArrayHeap() {
+    using ShaderRecompiler::Decoder::ImageDimension;
+    ResourcePlan plan;
+    plan.stage = ShaderType::Pixel;
+    plan.resource_tracking_complete = true;
+    plan.srt_plan_complete = true;
+    plan.srt_reads.resize(4);
+    plan.descriptor_sources.resize(4);
+    plan.descriptor_sources[0].dword_count = 8;
+    auto& table_indirect = plan.descriptor_sources[0].indirect_descriptor.emplace();
+    table_indirect.table_array = true;
+    table_indirect.table_mask = 0x1fffe0u;
+    plan.descriptor_sources[1].dword_count = 8;
+    plan.descriptor_sources[2].dword_count = 4;
+    plan.descriptor_sources[3].dword_count = 4;
+    auto& sampler_indirect = plan.descriptor_sources[3].indirect_descriptor.emplace();
+    sampler_indirect.selector.emplace();
+    sampler_indirect.selector->source = 2;
+
+    auto& table_image = plan.info.images.emplace_back();
+    table_image.source = 0;
+    table_image.resource_class = ImageResourceClass::Sampled;
+    table_image.dimension = ImageDimension::Dim2D;
+    auto& direct_image = plan.info.images.emplace_back();
+    direct_image.source = 1;
+    direct_image.resource_class = ImageResourceClass::Sampled;
+    direct_image.dimension = ImageDimension::Dim2D;
+    plan.info.samplers.emplace_back().source = 3;
+
+    ResourceSpecialization shape;
+    const char* reason = nullptr;
+    Require(GenericGraphicsShape(plan, shape, &reason), "a table array image was refused");
+    Require(shape.images.size() == 5, "table array heap shape did not place child before direct banks");
+    const uint32_t expected_table_offset = 4u + 1u + 256u * 2u;
+    Require(shape.samplers[0].indirect_mapping_offset == 4u, "selected sampler offset shifted");
+    Require(shape.images[0].heap && shape.images[0].table_capacity == 0u && shape.images[0].indirect_root == 0u &&
+                shape.images[0].indirect_mapping_offset == expected_table_offset,
+            "table array root did not use heap after samplers");
+    Require(shape.images[2].heap && shape.images[2].indirect_root == 0u &&
+                shape.images[2].indirect_mapping_offset == expected_table_offset,
+            "table array heap child did not match root");
+    Require(shape.images[1].indirect_root == 1u &&
+                shape.images[3].numeric_class == Prospero::TextureNumericClass::Uint &&
+                shape.images[4].numeric_class == Prospero::TextureNumericClass::Sint,
+            "direct image banks did not follow table array heap child");
+
+    const auto live_of = [&] {
+        ResourceSpecialization live;
+        live.images.assign(shape.images.begin(), shape.images.begin() + 3);
+        live.images[1].indirect_root = ImageResource::NoIndirectImage;
+        live.samplers = shape.samplers;
+        return live;
+    };
+    const auto snapshot_of = [&](size_t images) {
+        ResourceSnapshot snapshot;
+        snapshot.images.resize(images, {.dword_count = 8});
+        snapshot.images[1].dwords[0] = 9;
+        snapshot.samplers.resize(shape.samplers.size(), {.dword_count = 4});
+        return snapshot;
+    };
+    auto snapshot = snapshot_of(3);
+    Require(BindGenericGraphics(plan, snapshot, live_of(), shape), "table array heap views were refused");
+    Require(snapshot.images.size() == shape.images.size() && snapshot.images[1].dwords[0] == 9,
+            "direct image moved during table array heap binding");
+
+    auto moved = live_of();
+    moved.images[0].indirect_mapping_offset = expected_table_offset + 3u;
+    moved.images[2].indirect_mapping_offset = expected_table_offset + 3u;
+    snapshot = snapshot_of(3);
+    Require(!BindGenericGraphics(plan, snapshot, moved, shape), "moved table array heap offset was bound");
+
+    auto fallback_table = live_of();
+    fallback_table.images.pop_back();
+    fallback_table.images[0].heap = false;
+    fallback_table.images[0].indirect_root = ImageResource::NoIndirectImage;
+    fallback_table.images[0].indirect_mapping_offset = 0;
+    fallback_table.images[0].table_capacity = 32768u;
+    snapshot = snapshot_of(2);
+    Require(!BindGenericGraphics(plan, snapshot, fallback_table, shape), "non-heap table fallback was bound");
+}
+
 void SpeculationCoveredByRequestedLibraries() {
     ShaderModule vertex;
     ShaderModule pixel;
@@ -705,6 +786,7 @@ int main() {
     GenericShapeRefusalsNameTheirReason();
     GenericSelectedCandidates();
     GenericScalarTableHeap();
+    GenericTableArrayHeap();
     SpeculationCoveredByRequestedLibraries();
     TableGraphicsModuleRoundTrips();
     NativeGraphicsRequiresExactTableStages();
