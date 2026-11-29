@@ -329,6 +329,7 @@ private:
 		GuestRange     range;
 		GuestRange     metadata_range;
 		TableViewMemo  view;
+		ShaderRecompiler::IR::DescriptorValue source;
 		TextureBinding texture;
 	};
 	struct TableDescriptorHash {
@@ -404,17 +405,15 @@ private:
 			uint32_t                            capacity   = 0;
 			uint64_t                            slots_id   = 0;
 			uint64_t                            generation = 0;
+			ShaderRecompiler::IR::ImageTableSnapshotPtr snapshot;
 		};
 		struct Element {
-			TableElementResolution*               resolution = nullptr;
-			TableResolution*                      table      = nullptr;
-			ShaderRecompiler::IR::DescriptorValue source;
-			uint32_t                              root = 0;
-			TableImageRef                         pinned;
-			bool always            = false;
-			bool unchecked_backing = false;
-			GuestRange span_range;
-			GuestRange span_metadata;
+			TableElementResolution* resolution = nullptr;
+			uint32_t                root       = 0;
+			uint32_t                range      = 0;
+			TableImageRef           pinned;
+			GuestRange              span_range;
+			GuestRange              span_metadata;
 		};
 		struct PageSpan {
 			uint64_t first   = 0;
@@ -422,7 +421,6 @@ private:
 			uint32_t element = 0;
 		};
 		std::vector<Range>                   ranges;
-		std::vector<ShaderRecompiler::IR::DescriptorValue> values;
 		std::vector<Element>                 elements;
 		std::vector<uint32_t>                slots;
 		std::vector<vk::DescriptorImageInfo> infos;

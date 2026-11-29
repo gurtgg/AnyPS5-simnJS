@@ -1304,7 +1304,7 @@ void RenderExecutor::TrimTableResolutions() {
 size_t RenderExecutor::TrimTableBindings() {
 	size_t slots = 0;
 	for (const auto& [program, state]: m_table_states) {
-		slots += state.values.capacity();
+		slots += state.slots.capacity();
 	}
 	if (slots <= TableElementBudget) {
 		return slots;
@@ -1337,7 +1337,7 @@ size_t RenderExecutor::TrimTableBindings() {
 		for (const auto& entry: state.ring) {
 			heap.ReleasePersistent(entry.set);
 		}
-		slots -= state.values.capacity();
+		slots -= state.slots.capacity();
 		m_table_states.erase(found);
 		m_table_stats.retired_bindings++;
 	}
@@ -1466,10 +1466,17 @@ RenderExecutor::ResolveTableElement(TableResolution&                            
 	const auto prepared_stamp = element.prepared_stamp;
 	const auto prepared_index = element.prepared_index;
 	const auto version_slot   = element.version_slot;
+	const auto source =
+	    inserted
+	        ? (ShaderRecompiler::IR::ImageTableSlotCompatible(table.root, value)
+	               ? value
+	               : ShaderRecompiler::IR::DescriptorValue {.dword_count = 8u})
+	        : element.source;
 	element                   = {};
 	element.prepared_stamp    = prepared_stamp;
 	element.prepared_index    = prepared_index;
 	element.version_slot      = version_slot;
+	element.source            = source;
 	TableElementChanged(element);
 	element.image_epoch       = set_epoch;
 	element.checked_epoch = set_epoch;
@@ -1828,7 +1835,6 @@ void RenderExecutor::PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderI
 		const auto& value = changed.index != 0u && changed.index < table.slots.size()
 		                        ? table.slots[changed.index]
 		                        : null_value;
-		state.values[changed.slot] = value;
 		auto&                   resolution = *range.resolution;
 		auto&                   memo       = resolution.slots[changed.index];
 		TableElementResolution* element    = nullptr;
@@ -1859,8 +1865,8 @@ void RenderExecutor::PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderI
 			(void)ResolveTableElement(resolution, value, stamp, element);
 		}
 		const auto index = static_cast<uint32_t>(state.elements.size());
-		state.elements.push_back({.resolution = element, .table = &resolution, .source = value,
-		                          .root = roots.at(changed.range)});
+		state.elements.push_back({.resolution = element, .root = roots.at(changed.range),
+		                          .range = changed.range});
 		auto& entry = state.elements.back();
 		if (element->volatile_dcc || (!state.compute && DepthTableElement(texture_cache, element->texture))) {
 			state.always.push_back(index);
@@ -1946,8 +1952,12 @@ void RenderExecutor::FinishTableBindings(TableBindingState& state,
 		UnpinTableBindings(state);
 		return;
 	}
+	size_t total_slots = 0;
+	for (const auto& range: state.ranges) {
+		total_slots += range.capacity;
+	}
 	if (state.elements.size() != m_table_image_infos.size() ||
-	    state.values.size() != prepared.table_slots.size()) {
+	    total_slots != prepared.table_slots.size()) {
 		m_table_stats.left_size++;
 		UnpinTableBindings(state);
 		return;
@@ -2015,16 +2025,19 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 			same    = false;
 			return;
 		}
-		const auto& table = *snapshot.image_tables.at(root.table);
+		const auto& table_ptr = snapshot.image_tables.at(root.table);
+		const auto& table     = *table_ptr;
 		if (table.slots_id != 0 && table.slots_id == cached.slots_id) {
 			slot_index += root.table_capacity;
 			return;
 		}
-		cached.slots_id = table.slots_id;
+		const auto* old_slots = cached.snapshot ? &cached.snapshot->slots : nullptr;
 		for (uint32_t slot = 0; slot < root.table_capacity; slot++) {
+			const auto& old_value =
+			    old_slots != nullptr && slot != 0u && slot < old_slots->size() ? (*old_slots)[slot] : null_value;
 			const auto& value =
 			    slot != 0u && slot < table.slots.size() ? table.slots[slot] : null_value;
-			if (!(state.values[slot_index] == value)) {
+			if (!(old_value == value)) {
 				m_table_changed_slots.push_back(
 				    {static_cast<uint32_t>(slot_index), static_cast<uint32_t>(range_index - 1), slot});
 			}
@@ -2038,6 +2051,11 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 	if (range_index != state.ranges.size()) {
 		m_table_stats.layout++;
 		return false;
+	}
+	for (auto& cached: state.ranges) {
+		const auto& table_ptr = snapshot.image_tables.at(cached.table);
+		cached.slots_id       = table_ptr->slots_id;
+		cached.snapshot       = table_ptr;
 	}
 	state.mark_stamp++;
 	prepared.table_visits.clear();
@@ -2058,7 +2076,8 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 	MarkTableChanges(state, prepared);
 	for (const auto element: prepared.table_visits) {
 		auto& entry = state.elements[element];
-		(void)ResolveTableElement(*entry.table, entry.source, stamp, entry.resolution);
+		(void)ResolveTableElement(*state.ranges[entry.range].resolution, entry.resolution->source, stamp,
+		                          entry.resolution);
 	}
 	prepared.table_moved_slots = m_table_moved_slots;
 	return true;
@@ -2203,7 +2222,7 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 				if (auto* old_image = texture.TableImage().Get(texture_cache.m_slot_images)) {
 					old_image->binding = {};
 				}
-				texture = ResolveTableTexture(program.info.images.at(element.root), element.source);
+				texture = ResolveTableTexture(program.info.images.at(element.root), element.resolution->source);
 				view.valid = false;
 			}
 			BindImage(texture.image_id, false);
@@ -2233,8 +2252,8 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 		}
 		for (auto index = visited; index < prepared.table_visits.size(); index++) {
 			auto& element = state.elements[prepared.table_visits[index]];
-			(void)ResolveTableElement(*element.table, element.source, m_table_prepare_stamp,
-			                          element.resolution);
+			(void)ResolveTableElement(*state.ranges[element.range].resolution, element.resolution->source,
+			                          m_table_prepare_stamp, element.resolution);
 		}
 	}
 	for (const auto index: prepared.table_visits) {
@@ -2488,96 +2507,114 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			table_state->set_epoch     = m_context.GetTextureCache().ImageSetEpoch();
 			table_state->backing_epoch = Libs::LibKernel::Memory::BackingEpoch();
 			table_state->ranges.clear();
-			table_state->values.clear();
 			table_state->elements.clear();
 		}
 	}
-	ForEachImageTable(program.info.images, [&](uint32_t root_index, auto ) {
-		if (prepared.tables_reused) {
-			return;
-		}
-		const auto& root  = program.info.images.at(root_index);
-		const auto& table = *snapshot.image_tables.at(root.table);
-		static constexpr ShaderRecompiler::IR::DescriptorValue null_value {.dword_count = 8u};
-		auto& resolution = FindTableResolution(root);
-		table_state->ranges.push_back(
-		    {root, &resolution, root.table, root.table_capacity, table.slots_id, resolution.generation});
-		const auto add = [&](TableElementResolution&                      element,
-		                     const ShaderRecompiler::IR::DescriptorValue& value) {
-			if (element.prepared_stamp != stamp) {
-				element.prepared_stamp = stamp;
-				element.prepared_index = static_cast<uint32_t>(prepared.table_images.size());
-				BindImage(element.texture.image_id, false);
-				prepared.table_images.push_back(&element.texture);
-				prepared.table_sources.push_back({&element.view, &value, root_index, element.version_slot});
-				table_state->elements.push_back(
-				    {.resolution = &element, .table = &resolution, .source = value,
-				     .root = root_index});
-			}
-			prepared.table_slots.push_back(element.prepared_index);
+	if (table_state != nullptr && !prepared.tables_reused) {
+		struct PendingTable {
+			uint32_t         root_index = 0;
+			TableResolution* resolution = nullptr;
 		};
-		if (resolution.slots.size() < root.table_capacity) {
-			resolution.slots.resize(root.table_capacity);
+		std::vector<PendingTable> pending_tables;
+		size_t                    estimated_elements = 0;
+		size_t                    total_slots        = 0;
+		ForEachImageTable(program.info.images, [&](uint32_t root_index, auto ) {
+			const auto& root       = program.info.images.at(root_index);
+			const auto& table      = *snapshot.image_tables.at(root.table);
+			auto&       resolution = FindTableResolution(root);
+			pending_tables.push_back({root_index, &resolution});
+			const auto present = std::min<size_t>(root.table_capacity, std::max<size_t>(1, table.slots.size()));
+			estimated_elements += resolution.elements.empty()
+			                          ? present
+			                          : std::min<size_t>(present, resolution.elements.size());
+			total_slots += root.table_capacity;
+		});
+		if (table_state->elements.capacity() < estimated_elements) {
+			table_state->elements.reserve(estimated_elements);
 		}
-		const auto present = std::min<size_t>(root.table_capacity, std::max<size_t>(1, table.slots.size()));
-		const auto first_slot = prepared.table_slots.size();
-		const auto visit = [&](TableElementResolution& element, const auto& value) {
-			if (element.prepared_stamp != stamp) {
-				(void)ResolveTableElement(resolution, value, stamp, &element);
+		if (prepared.table_slots.capacity() < total_slots) {
+			prepared.table_slots.reserve(total_slots);
+		}
+		for (uint32_t range_index = 0; range_index < pending_tables.size(); range_index++) {
+			const auto  root_index = pending_tables[range_index].root_index;
+			auto&       resolution = *pending_tables[range_index].resolution;
+			const auto& root       = program.info.images.at(root_index);
+			const auto& table_ptr  = snapshot.image_tables.at(root.table);
+			const auto& table      = *table_ptr;
+			static constexpr ShaderRecompiler::IR::DescriptorValue null_value {.dword_count = 8u};
+			table_state->ranges.push_back(
+			    {root, &resolution, root.table, root.table_capacity, table.slots_id, resolution.generation,
+			     table_ptr});
+			const auto add = [&](TableElementResolution&                      element,
+			                     const ShaderRecompiler::IR::DescriptorValue& value) {
+				if (element.prepared_stamp != stamp) {
+					element.prepared_stamp = stamp;
+					element.prepared_index = static_cast<uint32_t>(prepared.table_images.size());
+					BindImage(element.texture.image_id, false);
+					prepared.table_images.push_back(&element.texture);
+					prepared.table_sources.push_back({&element.view, &value, root_index, element.version_slot});
+					table_state->elements.push_back(
+					    {.resolution = &element, .root = root_index, .range = range_index});
+				}
+				prepared.table_slots.push_back(element.prepared_index);
+			};
+			if (resolution.slots.size() < root.table_capacity) {
+				resolution.slots.resize(root.table_capacity);
 			}
-			add(element, value);
-		};
-		if (table.slots_id != 0 && resolution.slots_id == table.slots_id &&
-		    present <= resolution.matching_slots) {
-			if (present > resolution.grouped_slots) {
-				for (size_t first = 0; first < present;) {
-					auto& head = resolution.slots[first];
-					size_t end = first + 1;
-					while (end < present && resolution.slots[end].element == head.element) {
-						++end;
+			const auto present    = std::min<size_t>(root.table_capacity, std::max<size_t>(1, table.slots.size()));
+			const auto first_slot = prepared.table_slots.size();
+			const auto visit = [&](TableElementResolution& element, const auto& value) {
+				if (element.prepared_stamp != stamp) {
+					(void)ResolveTableElement(resolution, value, stamp, &element);
+				}
+				add(element, value);
+			};
+			if (table.slots_id != 0 && resolution.slots_id == table.slots_id &&
+			    present <= resolution.matching_slots) {
+				if (present > resolution.grouped_slots) {
+					for (size_t first = 0; first < present;) {
+						auto&  head = resolution.slots[first];
+						size_t end  = first + 1;
+						while (end < present && resolution.slots[end].element == head.element) {
+							++end;
+						}
+						head.run_end = static_cast<uint32_t>(end);
+						first        = end;
 					}
-					head.run_end = static_cast<uint32_t>(end);
+					resolution.grouped_slots = static_cast<uint32_t>(present);
+				}
+				for (size_t first = 0; first < present;) {
+					const auto& memo  = resolution.slots[first];
+					const auto& value = first != 0 ? table.slots[first] : null_value;
+					visit(*memo.element, value);
+					const auto end = std::min<size_t>(memo.run_end, present);
+					if (end > first + 1) {
+						prepared.table_slots.insert(prepared.table_slots.end(), end - first - 1,
+						                            memo.element->prepared_index);
+					}
 					first = end;
 				}
-				resolution.grouped_slots = static_cast<uint32_t>(present);
-			}
-			for (size_t first = 0; first < present;) {
-				const auto& memo = resolution.slots[first];
-				const auto& value = first != 0 ? table.slots[first] : null_value;
-				visit(*memo.element, value);
-				const auto end = std::min<size_t>(memo.run_end, present);
-				if (end > first + 1) {
-					prepared.table_slots.insert(prepared.table_slots.end(), end - first - 1,
-					                            memo.element->prepared_index);
+			} else {
+				for (size_t slot = 0; slot < present; ++slot) {
+					const auto& value = slot != 0 ? table.slots[slot] : null_value;
+					auto&       memo  = resolution.slots[slot];
+					if (memo.element != nullptr && memo.dwords == value.dwords) {
+						visit(*memo.element, value);
+					} else {
+						auto& element = ResolveTableElement(resolution, value, stamp);
+						memo          = {value.dwords, &element, element.version_slot};
+						add(element, value);
+					}
 				}
-				first = end;
+				resolution.slots_id       = table.slots_id;
+				resolution.matching_slots = static_cast<uint32_t>(present);
+				resolution.grouped_slots  = 0;
 			}
-		} else {
-			for (size_t slot = 0; slot < present; ++slot) {
-				const auto& value = slot != 0 ? table.slots[slot] : null_value;
-				auto& memo = resolution.slots[slot];
-				if (memo.element != nullptr && memo.dwords == value.dwords) {
-					visit(*memo.element, value);
-				} else {
-					auto& element = ResolveTableElement(resolution, value, stamp);
-					memo          = {value.dwords, &element, element.version_slot};
-					add(element, value);
-				}
-			}
-			resolution.slots_id = table.slots_id;
-			resolution.matching_slots = static_cast<uint32_t>(present);
-			resolution.grouped_slots = 0;
+			const auto padding    = root.table_capacity - present;
+			const auto null_index = prepared.table_slots[first_slot];
+			prepared.table_slots.insert(prepared.table_slots.end(), padding, null_index);
 		}
-		const auto padding = root.table_capacity - present;
-		const auto null_index = prepared.table_slots[first_slot];
-		prepared.table_slots.insert(prepared.table_slots.end(), padding, null_index);
-		auto& values = table_state->values;
-		values.push_back(null_value);
-		if (present > 1) {
-			values.insert(values.end(), table.slots.begin() + 1, table.slots.begin() + present);
-		}
-		values.insert(values.end(), padding, null_value);
-	});
+	}
 	if (!same_program || prepared.samplers.size() != program.info.samplers.size() ||
 	    prepared.last_samplers != snapshot.samplers) {
 		prepared.samplers.clear();
