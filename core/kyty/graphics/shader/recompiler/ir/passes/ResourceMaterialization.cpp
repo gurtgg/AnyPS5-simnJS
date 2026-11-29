@@ -1602,8 +1602,20 @@ bool MaterializeImageTableHeap(const ResourcePlan& program,
 		const auto found = std::ranges::find_if(captured->slots, [&](const auto& value) {
 			return ImageTableSlotCompatible(profile, value) && ImageTableHeapExemplar(profile, value);
 		});
-		if (found == captured->slots.end() ||
-		    !runtime.image_heap->AcquireList({.owner = &program, .resource = image_index, .root = &profile,
+		if (found == captured->slots.end()) {
+			const bool any_compatible = std::ranges::any_of(captured->slots, [&](const auto& value) {
+				return ImageTableSlotCompatible(profile, value);
+			});
+			if (!any_compatible && fixed_heap != nullptr) {
+				ImageHeapView idle;
+				if (!runtime.image_heap->NullSlots(idle)) return false;
+				snapshot.specialization_reads.emplace_back(base, size);
+				AppendFixedHeap(snapshot.flattened_srt, snapshot.images, specialization.images, image_index, *fixed_heap, idle);
+				return true;
+			}
+			return false;
+		}
+		if (!runtime.image_heap->AcquireList({.owner = &program, .resource = image_index, .root = &profile,
 		                                      .values = {}, .table = captured}, view)) return false;
 		exemplar = *found;
 		snapshot.specialization_reads.emplace_back(base, size);
@@ -3635,9 +3647,11 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 		}
 		if (!use_table) {
 			if (fixed_table_heap && runtime.image_heap == nullptr) return false;
-			const auto fixed_heap = fixed_table_heap ? GenericHeapViews(std::span(fixed_layout->images), i) : FixedHeap {};
+			const bool target_table_heap = i < views.size() && views[i].heap &&
+			                               (fixed_layout != nullptr || unavailable_heap != nullptr);
+			const auto target_heap = target_table_heap ? GenericHeapViews(views, i) : FixedHeap {};
 			if (MaterializeImageTableHeap(program, indirect, table, i, observed, snapshot, specialization, captured,
-			                              fixed_table_heap ? &fixed_heap : nullptr))
+			                              !target_heap.views.empty() ? &target_heap : nullptr))
 				continue;
 			if (fixed_table_heap) return false;
 			if (unavailable_heap != nullptr && i < views.size() && views[i].heap) {

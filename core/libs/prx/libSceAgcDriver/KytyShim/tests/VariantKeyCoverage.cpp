@@ -941,6 +941,75 @@ int main() {
 	FallbackBufferForms();
 	FallbackOnce();
 
+	{
+		IR::ResourcePlan table_plan;
+		table_plan.stage = ShaderType::Compute;
+		table_plan.resource_tracking_complete = true;
+		table_plan.srt_plan_complete = true;
+		const auto sharp = MakeSharp(TableAddress, 256u, 3);
+		auto& src = table_plan.descriptor_sources.emplace_back();
+		src.dword_count = 4;
+		for (size_t i = 0; i < 4; ++i) src.dwords[i] = IR::Value(sharp[i]);
+		auto& arr = table_plan.descriptor_sources.emplace_back();
+		arr.dword_count = 8;
+		arr.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {
+		    .table_source = 0u, .table_mask = 0xe0u, .table_array = true};
+		auto& img = table_plan.info.images.emplace_back();
+		img.source = 1u;
+		img.resource_class = IR::ImageResourceClass::Sampled;
+		img.dimension = Recompiler::Decoder::ImageDimension::Dim2D;
+		IR::CompileSrtWalker(table_plan);
+
+		struct NullTableHeap final: IR::ImageHeapSource {
+			bool allow_list = false;
+			bool Acquire(const IR::ImageHeapRequest&, IR::ImageHeapView&) override { return false; }
+			bool AcquireList(const IR::ImageHeapList&, IR::ImageHeapView&) override { return allow_list; }
+			bool NullSlots(IR::ImageHeapView& result) override {
+				result = {.slots = 0x400000000ull, .slot_count = 8u, .kinds = {}};
+				return true;
+			}
+		};
+
+		IR::ResourceSpecialization table_spec;
+		auto& troot = table_spec.images.emplace_back();
+		troot.dimension = Recompiler::Decoder::ImageDimension::Dim2D;
+		troot.table = 0u;
+		troot.table_capacity = 256u;
+		troot.table_entry_mask = 7u;
+
+		IR::ResourceSpecialization heap_target;
+		IR::ResourceSpecialization::Image hroot;
+		hroot.indirect_root = 0u;
+		hroot.heap = true;
+		hroot.dimension = Recompiler::Decoder::ImageDimension::Dim2D;
+		heap_target.images.push_back(hroot);
+		heap_target.images.push_back(hroot);
+
+		IR::ImageTableSnapshot empty_snap {.base = TableAddress, .size = 256u, .offset = 0u, .entry_mask = 7u, .r128 = false};
+		empty_snap.slots.push_back(IR::DescriptorValue {.dword_count = 8u});
+		empty_snap.mapping.assign(9u, 0u);
+		empty_snap.mapping[0] = 8u;
+
+		IR::ResourceSnapshot snap;
+		snap.images.resize(1u, {.dword_count = 8u});
+		snap.image_tables.push_back(std::make_shared<const IR::ImageTableSnapshot>(empty_snap));
+
+		NullTableHeap null_heap;
+		const IR::SrtRuntime rt {.read_specialization_memory = ReadTable, .image_heap = &null_heap};
+		IR::ResourceSnapshot rebound;
+		Check(IR::RebindComputeImages(table_plan, rt, snap, table_spec, heap_target, rebound) &&
+		          rebound.images.size() == 2u,
+		      "empty table_array rebinds to ImageHeap via NullSlots");
+
+		auto non_empty = empty_snap;
+		non_empty.slots.push_back(TextureAt(TextureAddress(0), false));
+		snap.image_tables[0] = std::make_shared<const IR::ImageTableSnapshot>(non_empty);
+		IR::ClearServeRefusal();
+		Check(!IR::RebindComputeImages(table_plan, rt, snap, table_spec, heap_target, rebound) &&
+		          IR::ClosestServeRefusal().step == IR::ServeRefusal::Step::HeapUnavailable,
+		      "compatible table_array still reports HeapUnavailable when AcquireList fails");
+	}
+
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
