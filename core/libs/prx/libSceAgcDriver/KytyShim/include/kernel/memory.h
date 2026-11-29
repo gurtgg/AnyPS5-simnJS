@@ -138,6 +138,7 @@ bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size)
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 [[nodiscard]] const void* FindBackingPointer(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool GuestViewRange(const uint8_t** base, uint64_t* guest_bytes, uint64_t* view_bytes);
+[[nodiscard]] bool QueryHostBacking(const void* host, uint64_t* base, uint64_t* bytes, uint64_t* token);
 bool TryGetBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
 bool TryGetSparseBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
 bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs);

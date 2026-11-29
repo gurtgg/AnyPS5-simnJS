@@ -90,6 +90,7 @@ int DoMunmap_nid_no_patch(void* addr, std::size_t len);
 void* DirectMemoryMapHostView_nid_no_patch(std::uintptr_t address, std::size_t bytes, int prot);
 #ifdef _WIN32
 bool DirectMemoryCommitGuestFile_nid_no_patch(void* addr, std::size_t len, std::uint32_t winProt);
+bool DirectMemoryHostBacking_nid_no_patch(const void* addr, std::uintptr_t* baseOut, std::size_t* bytesOut, std::uint64_t* tokenOut);
 #endif
 }
 #endif

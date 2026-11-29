@@ -1377,6 +1377,124 @@ const char* CheckManyImports(GraphicContext& graphics) {
 	return failure;
 #endif
 }
+
+const char* CheckSectionSlabs(GraphicContext& graphics) {
+#ifndef _WIN32
+	(void)graphics;
+	return nullptr;
+#else
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* view = const_cast<GuestHostView*>(renderer.GetBufferCache().GetGuestHostView());
+	if (view == nullptr || !view->Enabled()) return nullptr;
+
+	constexpr uint64_t PhysBytes  = 0x100000;
+	constexpr uint64_t SliceBytes = 0x10000;
+	constexpr uint64_t SecondOff  = 0x40000;
+	int64_t            phys1      = 0;
+	if (DirectMemoryAlloc(0, 0x100000000ll, PhysBytes, 0x10000, 0, &phys1) != 0) {
+		return "DirectMemoryAlloc failed for first section";
+	}
+	void* addr1 = reinterpret_cast<void*>(0x2000000000ull);
+	void* addr2 = reinterpret_cast<void*>(0x2000100000ull);
+	if (DoMapDirect(&addr1, SliceBytes, CpuReadWrite, 0x10, phys1, 0) != 0 ||
+	    DoMapDirect(&addr2, SliceBytes, CpuReadWrite, 0x10, phys1 + SecondOff, 0) != 0) {
+		return "DoMapDirect failed for first section";
+	}
+	const auto guest1 = reinterpret_cast<uint64_t>(addr1);
+	const auto guest2 = reinterpret_cast<uint64_t>(addr2);
+	std::memset(addr1, 0x11, SliceBytes);
+	std::memset(addr2, 0x22, SliceBytes);
+
+	view->Import(guest1, SliceBytes);
+	view->Import(guest2, SliceBytes);
+	view->Publish();
+
+	std::vector<vk::Buffer> bufs1;
+	std::vector<uint64_t>   offs1;
+	view->ForEachSource(guest1, SliceBytes, [&](uint64_t, uint64_t, vk::Buffer buf, uint64_t off) {
+		bufs1.push_back(buf);
+		offs1.push_back(off);
+	});
+	std::vector<vk::Buffer> bufs2;
+	std::vector<uint64_t>   offs2;
+	view->ForEachSource(guest2, SliceBytes, [&](uint64_t, uint64_t, vk::Buffer buf, uint64_t off) {
+		bufs2.push_back(buf);
+		offs2.push_back(off);
+	});
+	if (bufs1.size() != 1 || bufs2.size() != 1) return "expected one import per section slice";
+	if (bufs1[0] != bufs2[0]) return "two slices in the same section did not coalesce onto one slab";
+	if (offs1[0] == offs2[0] || offs2[0] - offs1[0] != SecondOff) {
+		return "coalesced slab offsets did not reflect section offset";
+	}
+	const vk::Buffer first_slab_buf = bufs1[0];
+
+	const uint8_t* view_base   = nullptr;
+	uint64_t       guest_bytes = 0;
+	uint64_t       view_bytes  = 0;
+	if (!Libs::LibKernel::Memory::GuestViewRange(&view_base, &guest_bytes, &view_bytes)) {
+		return "GuestViewRange failed";
+	}
+	uint64_t token1 = 0;
+	if (!Libs::LibKernel::Memory::QueryHostBacking(view_base + guest_bytes + static_cast<uint64_t>(phys1),
+	                                               nullptr, nullptr, &token1) ||
+	    token1 == 0) {
+		return "QueryHostBacking failed for first section";
+	}
+
+	view->NoteReach();
+	const auto inflight_tick = scheduler.CurrentTick();
+	view->Forget(guest1, SliceBytes);
+	view->Forget(guest2, SliceBytes);
+	if (view->Totals().retiring == 0) return "Forget did not retire imports while GPU work was in flight";
+
+	if (DoMunmap(addr1, SliceBytes) != 0 || DoMunmap(addr2, SliceBytes) != 0) {
+		return "DoMunmap failed for first section";
+	}
+	DirectMemoryFree(phys1, PhysBytes);
+
+	int64_t phys2 = 0;
+	if (DirectMemoryAlloc(phys1, phys1 + PhysBytes, PhysBytes, 0x10000, 0, &phys2) != 0 || phys2 != phys1) {
+		return "second DirectMemoryAlloc did not reuse the same physical address";
+	}
+	void* addr3 = reinterpret_cast<void*>(0x2000200000ull);
+	if (DoMapDirect(&addr3, SliceBytes, CpuReadWrite, 0x10, phys2, 0) != 0) {
+		return "DoMapDirect failed for second section";
+	}
+	const auto guest3 = reinterpret_cast<uint64_t>(addr3);
+	std::memset(addr3, 0x33, SliceBytes);
+
+	uint64_t token2 = 0;
+	if (!Libs::LibKernel::Memory::QueryHostBacking(view_base + guest_bytes + static_cast<uint64_t>(phys2),
+	                                               nullptr, nullptr, &token2) ||
+	    token2 == 0) {
+		return "QueryHostBacking failed for second section";
+	}
+	if (token2 == token1) return "remapped section at same physical address reused backing token";
+
+	view->Import(guest3, SliceBytes);
+	view->Publish();
+	std::vector<vk::Buffer> bufs3;
+	view->ForEachSource(guest3, SliceBytes, [&](uint64_t, uint64_t, vk::Buffer buf, uint64_t) {
+		bufs3.push_back(buf);
+	});
+	if (bufs3.size() != 1) return "expected one import for remapped section";
+	if (bufs3[0] == first_slab_buf) {
+		return "remapped section at same address reused the retiring slab while GPU work was in flight";
+	}
+
+	Finish(scheduler);
+	view->Reap();
+	if (view->Totals().retiring != 0) return "Reap did not destroy retired imports after GPU tick finished";
+
+	if (DoMunmap(addr3, SliceBytes) != 0) return "DoMunmap failed for second section";
+	DirectMemoryFree(phys2, PhysBytes);
+	return nullptr;
+#endif
+}
 }
 
 extern "C" int RunKytyMirrorWindowsTest() {
@@ -1410,6 +1528,7 @@ extern "C" int RunKytyMirrorWindowsTest() {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, true);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckSparseImport(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckManyImports(graphics);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckSectionSlabs(graphics);
 	if (sceKernelMunmap(address, GuestBytes) != 0) {
 		std::fprintf(stderr, "%s: FAILED: could not unmap guest backing\n", Name);
 		return 1;

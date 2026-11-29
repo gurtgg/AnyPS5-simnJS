@@ -94,7 +94,7 @@ public:
 			const auto& import = at->second;
 			const auto  begin  = std::max(vaddr, import.guest);
 			const auto  end    = std::min(vaddr + size, import.guest + import.bytes);
-			func(begin, end - begin, import.buffer, begin - import.guest);
+			func(begin, end - begin, import.buffer, import.buffer_offset + (begin - import.guest));
 		}
 	}
 
@@ -139,14 +139,32 @@ private:
 		uint8_t* host  = nullptr;
 	};
 
-	struct Imported {
+	struct SlabKey {
+		uint8_t* host  = nullptr;
+		uint64_t token = 0;
+		auto operator<=>(const SlabKey&) const = default;
+	};
+
+	struct HostSlab {
 		MemoryTelemetry::Allocation charge;
 		vk::Buffer       buffer  = nullptr;
 		vk::DeviceMemory memory  = nullptr;
 		uint64_t         address = 0;
-		uint64_t         guest   = 0;
-		uint64_t         bytes   = 0;
 		uint8_t*         host    = nullptr;
+		uint64_t         bytes   = 0;
+		uint64_t         token   = 0;
+		uint64_t         refs    = 0;
+		bool             pooled  = false;
+	};
+
+	struct Imported {
+		HostSlab*  slab          = nullptr;
+		vk::Buffer buffer        = nullptr;
+		uint64_t   buffer_offset = 0;
+		uint64_t   address       = 0;
+		uint64_t   guest         = 0;
+		uint64_t   bytes         = 0;
+		uint8_t*   host          = nullptr;
 	};
 
 	void               ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made);
@@ -156,6 +174,10 @@ private:
 	                                   uint64_t epoch);
 	void               DropHolesLocked(uint64_t begin, uint64_t end);
 	void               HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const;
+	[[nodiscard]] bool CreateSlab(uint8_t* host, uint64_t bytes, uint64_t guest, HostSlab& slab);
+	void               DestroySlab(HostSlab& slab);
+	[[nodiscard]] bool AcquireSlab(uint8_t* host, uint64_t bytes, uint64_t guest, HostSlab*& out_slab, uint64_t& out_offset);
+	void               ReleaseSlab(HostSlab* slab);
 	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import);
 	void               Destroy(Imported& import);
 	void               WriteEntries(const Imported& import, bool present);
@@ -202,6 +224,8 @@ private:
 	};
 	QuietRefresh          m_quiet;
 	bool                  m_refusal_logged = false;
+	std::mutex                                   m_slab_mutex;
+	std::map<SlabKey, std::unique_ptr<HostSlab>> m_slabs;
 };
 
 }

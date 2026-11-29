@@ -100,6 +100,7 @@ struct GuestView {
     std::atomic<DirectMemoryViewObserver> observer{nullptr};
     std::atomic<DirectMemoryProtectionObserver> protectionObserver{nullptr};
     std::vector<HANDLE> chunks;
+    std::vector<std::uint64_t> chunkTokens;
     std::size_t guestBytes = 0;
     std::size_t viewBytes = 0;
     std::uint8_t* view = nullptr;
@@ -109,8 +110,10 @@ struct GuestView {
         std::uintptr_t end;
         HANDLE section;
         std::uint64_t offset;
+        std::uint64_t token;
     };
     std::map<std::uintptr_t, DirectView> directViews;
+    std::uint64_t nextBackingToken = 1;
 };
 
 static GuestView& View() {
@@ -195,6 +198,7 @@ static HANDLE GuestChunk(std::uintptr_t address) {
         throw std::system_error(error, std::system_category(), "map a guest memory section into the view");
     }
     view.chunks[index] = section;
+    view.chunkTokens[index] = view.nextBackingToken++;
     return section;
 }
 
@@ -256,7 +260,7 @@ static void PlaceDirectView(GuestView& view, std::uintptr_t start, std::uintptr_
         std::snprintf(message, sizeof(message), "map a direct memory backing into the view at physical 0x%llx+0x%zx, section offset 0x%llx", static_cast<unsigned long long>(start - reinterpret_cast<std::uintptr_t>(DirectViewAddress(0))), bytes, static_cast<unsigned long long>(offset));
         throw std::system_error(error, std::system_category(), message);
     }
-    view.directViews.emplace(start, GuestView::DirectView{end, section, offset});
+    view.directViews.emplace(start, GuestView::DirectView{end, section, offset, view.nextBackingToken++});
 }
 static void MapDirectView(HANDLE section, std::uint64_t physical, std::size_t bytes) {
     using UnmapFunction = BOOL(WINAPI*)(HANDLE, PVOID, ULONG);
@@ -2832,6 +2836,7 @@ bool DirectMemoryEnableView_nid_no_patch(DirectMemoryViewObserver observer, std:
             throw std::system_error(error, std::system_category(), "split the guest memory view");
         }
         guestView.chunks.assign((guestEnd + GuestChunkBytes - 1) / GuestChunkBytes, nullptr);
+        guestView.chunkTokens.assign(guestView.chunks.size(), 0);
         guestView.used.assign((guestEnd / PS5_PAGE_SIZE + 63) / 64, 0);
         guestView.guestBytes = guestEnd;
         guestView.viewBytes = total;
@@ -2964,6 +2969,34 @@ int DoMunmap_nid_no_patch(void* addr, std::size_t len) {
 #ifdef _WIN32
 bool DirectMemoryCommitGuestFile_nid_no_patch(void* addr, std::size_t len, std::uint32_t winProt) {
     return CommitGuestFile(addr, len, static_cast<DWORD>(winProt));
+}
+
+bool DirectMemoryHostBacking_nid_no_patch(const void* addr, std::uintptr_t* baseOut, std::size_t* bytesOut, std::uint64_t* tokenOut) {
+    auto& view = View();
+    if (addr == nullptr) return false;
+    std::lock_guard lock(view.lock);
+    if (view.view == nullptr) return false;
+    const auto viewBase = reinterpret_cast<std::uintptr_t>(view.view);
+    const auto address = reinterpret_cast<std::uintptr_t>(addr);
+    if (address < viewBase || address - viewBase >= view.viewBytes) return false;
+    const auto offset = address - viewBase;
+    if (offset < view.guestBytes) {
+        const auto index = offset / GuestChunkBytes;
+        if (index >= view.chunks.size() || view.chunks[index] == nullptr || view.chunkTokens[index] == 0) return false;
+        const auto chunkStart = index * GuestChunkBytes;
+        if (baseOut != nullptr) *baseOut = viewBase + chunkStart;
+        if (bytesOut != nullptr) *bytesOut = std::min<std::size_t>(GuestChunkBytes, view.guestBytes - chunkStart);
+        if (tokenOut != nullptr) *tokenOut = view.chunkTokens[index];
+        return true;
+    }
+    auto at = view.directViews.upper_bound(address);
+    if (at == view.directViews.begin()) return false;
+    --at;
+    if (address >= at->second.end || at->second.token == 0) return false;
+    if (baseOut != nullptr) *baseOut = at->first;
+    if (bytesOut != nullptr) *bytesOut = static_cast<std::size_t>(at->second.end - at->first);
+    if (tokenOut != nullptr) *tokenOut = at->second.token;
+    return true;
 }
 #endif
 #endif

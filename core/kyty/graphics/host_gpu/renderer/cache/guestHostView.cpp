@@ -10,6 +10,16 @@
 
 #include <fmt/format.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -243,13 +253,177 @@ void GuestHostView::Refuse(uint64_t guest, uint64_t bytes, const char* why) {
 }
 
 void GuestHostView::Destroy(Imported& import) {
-	if (import.buffer) m_graphics.device.destroyBuffer(import.buffer);
-	if (import.memory) {
-		m_graphics.device.freeMemory(import.memory);
-		import.charge.Release();
-		MemoryTelemetry::imported.fetch_sub(import.bytes, std::memory_order_relaxed);
-	}
+	if (import.slab != nullptr) ReleaseSlab(import.slab);
 	import = {};
+}
+
+void GuestHostView::DestroySlab(HostSlab& slab) {
+	if (slab.buffer) m_graphics.device.destroyBuffer(slab.buffer);
+	if (slab.memory) {
+		m_graphics.device.freeMemory(slab.memory);
+		slab.charge.Release();
+		MemoryTelemetry::imported.fetch_sub(slab.bytes, std::memory_order_relaxed);
+	}
+	slab.buffer  = nullptr;
+	slab.memory  = nullptr;
+	slab.address = 0;
+	slab.bytes   = 0;
+}
+
+bool GuestHostView::CreateSlab(uint8_t* host, uint64_t bytes, uint64_t guest, HostSlab& slab) {
+	const auto                         device = m_graphics.device;
+	vk::MemoryHostPointerPropertiesEXT properties {};
+	if (device.getMemoryHostPointerPropertiesEXT(ImportHandle, host, &properties) != vk::Result::eSuccess) {
+		Refuse(guest, bytes, "the driver gives no memory type for its host pages");
+		return false;
+	}
+	const vk::ExternalMemoryBufferCreateInfo external {.handleTypes = ImportHandle};
+	const vk::BufferCreateInfo               info {.pNext = &external, .size = bytes, .usage = ImportUsage};
+	if (device.createBuffer(&info, nullptr, &slab.buffer) != vk::Result::eSuccess) {
+		slab.buffer = nullptr;
+		Refuse(guest, bytes, "the driver refused the buffer");
+		return false;
+	}
+	vk::MemoryRequirements requirements {};
+	device.getBufferMemoryRequirements(slab.buffer, &requirements);
+	const auto type = PickType(m_graphics.physical_device_memory_properties, requirements.memoryTypeBits & properties.memoryTypeBits);
+	if (type == UINT32_MAX || requirements.size > bytes) {
+		DestroySlab(slab);
+		Refuse(guest, bytes,
+		       type == UINT32_MAX ? "no memory type the host can see takes both the buffer and its host pages"
+		                          : "the buffer does not fit the size of its host pages");
+		return false;
+	}
+	const vk::ImportMemoryHostPointerInfoEXT imported {.handleType = ImportHandle, .pHostPointer = host};
+	const vk::MemoryAllocateFlagsInfo        flags {.pNext = &imported, .flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
+	const vk::MemoryAllocateInfo allocate {.pNext = &flags, .allocationSize = bytes, .memoryTypeIndex = type};
+	const auto allocated = device.allocateMemory(&allocate, nullptr, &slab.memory);
+	if (allocated == vk::Result::eSuccess) {
+		slab.bytes = bytes;
+		slab.charge.Add(MemoryTelemetry::Kind::Other, m_graphics.IsLocalMemoryType(type), bytes);
+		MemoryTelemetry::imported.fetch_add(bytes, std::memory_order_relaxed);
+	}
+	if (allocated != vk::Result::eSuccess || device.bindBufferMemory(slab.buffer, slab.memory, 0) != vk::Result::eSuccess) {
+		DestroySlab(slab);
+		Refuse(guest, bytes, "the driver refused to import its host pages");
+		return false;
+	}
+	const vk::BufferDeviceAddressInfo address {.buffer = slab.buffer};
+	slab.address = device.getBufferAddress(&address);
+	slab.host    = host;
+	return true;
+}
+
+bool GuestHostView::AcquireSlab(uint8_t* host, uint64_t bytes, uint64_t guest, HostSlab*& out_slab, uint64_t& out_offset) {
+	out_slab   = nullptr;
+	out_offset = 0;
+#ifdef _WIN32
+	constexpr uint64_t SlabBytes = uint64_t {1} << 20u;
+	uint64_t           backing_base  = 0;
+	uint64_t           backing_bytes = 0;
+	uint64_t           backing_token = 0;
+	MEMORY_BASIC_INFORMATION mbi {};
+	if (LibKernel::Memory::QueryHostBacking(host, &backing_base, &backing_bytes, &backing_token) &&
+	    backing_token != 0 && VirtualQuery(host, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT) {
+		const auto host_addr    = reinterpret_cast<uintptr_t>(host);
+		const auto commit_base  = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+		const auto commit_end   = commit_base + mbi.RegionSize;
+		const auto span_base    = std::max<uint64_t>(backing_base, commit_base);
+		const auto span_end     = std::min<uint64_t>(backing_base + backing_bytes, commit_end);
+		const auto align        = std::max(m_alignment, PageSize);
+		const auto aligned_base = Common::AlignUp(span_base, align);
+		const auto aligned_end  = Common::AlignDown(span_end, align);
+		if (aligned_base < aligned_end) {
+			const auto slab_host_addr = std::max<uint64_t>(aligned_base, Common::AlignDown(host_addr, SlabBytes));
+			const auto slab_end_addr  = std::min<uint64_t>(aligned_end, Common::AlignUp(host_addr + bytes, SlabBytes));
+			if (host_addr >= slab_host_addr && host_addr + bytes <= slab_end_addr) {
+				auto* const    slab_host  = reinterpret_cast<uint8_t*>(slab_host_addr);
+				const uint64_t slab_bytes = slab_end_addr - slab_host_addr;
+				const SlabKey  key {.host = slab_host, .token = backing_token};
+				bool           covered_existing = true;
+				{
+					std::lock_guard lock(m_slab_mutex);
+					if (const auto found = m_slabs.find(key); found != m_slabs.end()) {
+						auto* const existing      = found->second.get();
+						const auto  existing_addr = reinterpret_cast<uintptr_t>(existing->host);
+						if (host_addr >= existing_addr && host_addr + bytes <= existing_addr + existing->bytes) {
+							existing->refs++;
+							out_slab   = existing;
+							out_offset = host_addr - existing_addr;
+							return true;
+						}
+						covered_existing = false;
+					}
+				}
+				if (covered_existing) {
+					auto created    = std::make_unique<HostSlab>();
+					created->token  = backing_token;
+					created->pooled = true;
+					created->refs   = 1;
+					const uint64_t slab_guest = guest - (host_addr - slab_host_addr);
+					if (CreateSlab(slab_host, slab_bytes, slab_guest, *created)) {
+						std::unique_ptr<HostSlab> extra;
+						{
+							std::lock_guard lock(m_slab_mutex);
+							if (const auto found = m_slabs.find(key); found != m_slabs.end()) {
+								auto* const existing      = found->second.get();
+								const auto  existing_addr = reinterpret_cast<uintptr_t>(existing->host);
+								if (host_addr >= existing_addr && host_addr + bytes <= existing_addr + existing->bytes) {
+									existing->refs++;
+									out_slab   = existing;
+									out_offset = host_addr - existing_addr;
+									extra      = std::move(created);
+								} else {
+									created->pooled = false;
+									out_slab        = created.release();
+									out_offset      = host_addr - slab_host_addr;
+									return true;
+								}
+							} else {
+								out_slab   = created.get();
+								out_offset = host_addr - slab_host_addr;
+								m_slabs.emplace(key, std::move(created));
+								return true;
+							}
+						}
+						if (extra != nullptr) {
+							DestroySlab(*extra);
+							return true;
+						}
+					}
+				}
+			}
+		}
+	}
+#endif
+	auto slab = std::make_unique<HostSlab>();
+	if (!CreateSlab(host, bytes, guest, *slab)) return false;
+	slab->refs   = 1;
+	slab->pooled = false;
+	out_slab     = slab.release();
+	out_offset   = 0;
+	return true;
+}
+
+void GuestHostView::ReleaseSlab(HostSlab* slab) {
+	if (slab == nullptr) return;
+	std::unique_ptr<HostSlab> doomed;
+	{
+		std::lock_guard lock(m_slab_mutex);
+		if (slab->refs == 0 || --slab->refs != 0) return;
+		if (slab->pooled) {
+			if (const auto found = m_slabs.find({slab->host, slab->token});
+			    found != m_slabs.end() && found->second.get() == slab) {
+				doomed = std::move(found->second);
+				m_slabs.erase(found);
+			} else {
+				doomed.reset(slab);
+			}
+		} else {
+			doomed.reset(slab);
+		}
+	}
+	if (doomed != nullptr) DestroySlab(*doomed);
 }
 
 bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import) {
@@ -268,54 +442,44 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, I
 	host += first - pointer;
 	guest += first - pointer;
 	bytes = last - first;
-	const auto                         device = m_graphics.device;
-	vk::MemoryHostPointerPropertiesEXT properties {};
-	if (device.getMemoryHostPointerPropertiesEXT(ImportHandle, host, &properties) != vk::Result::eSuccess) {
-		Refuse(guest, bytes, "the driver gives no memory type for its host pages");
-		return false;
-	}
-	const vk::ExternalMemoryBufferCreateInfo external {.handleTypes = ImportHandle};
-	const vk::BufferCreateInfo               info {.pNext = &external, .size = bytes, .usage = ImportUsage};
-	if (device.createBuffer(&info, nullptr, &import.buffer) != vk::Result::eSuccess) {
+	if (!AcquireSlab(host, bytes, guest, import.slab, import.buffer_offset)) {
 		import = {};
-		Refuse(guest, bytes, "the driver refused the buffer");
 		return false;
 	}
-	vk::MemoryRequirements requirements {};
-	device.getBufferMemoryRequirements(import.buffer, &requirements);
-	const auto type = PickType(m_graphics.physical_device_memory_properties, requirements.memoryTypeBits & properties.memoryTypeBits);
-	if (type == UINT32_MAX || requirements.size > bytes) {
-		Destroy(import);
-		Refuse(guest, bytes,
-		       type == UINT32_MAX ? "no memory type the host can see takes both the buffer and its host pages"
-		                          : "the buffer does not fit the size of its host pages");
-		return false;
-	}
-	const vk::ImportMemoryHostPointerInfoEXT imported {.handleType = ImportHandle, .pHostPointer = host};
-	const vk::MemoryAllocateFlagsInfo        flags {.pNext = &imported, .flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
-	const vk::MemoryAllocateInfo allocate {.pNext = &flags, .allocationSize = bytes, .memoryTypeIndex = type};
-	const auto allocated = device.allocateMemory(&allocate, nullptr, &import.memory);
-	if (allocated == vk::Result::eSuccess) {
-		import.bytes = bytes;
-		import.charge.Add(MemoryTelemetry::Kind::Other, m_graphics.IsLocalMemoryType(type), bytes);
-		MemoryTelemetry::imported.fetch_add(bytes, std::memory_order_relaxed);
-	}
-	if (allocated != vk::Result::eSuccess || device.bindBufferMemory(import.buffer, import.memory, 0) != vk::Result::eSuccess) {
-		Destroy(import);
-		Refuse(guest, bytes, "the driver refused to import its host pages");
-		return false;
-	}
-	const vk::BufferDeviceAddressInfo address {.buffer = import.buffer};
-	import.address = device.getBufferAddress(&address);
+	import.buffer  = import.slab->buffer;
+	import.address = import.slab->address + import.buffer_offset;
 	import.guest   = guest;
+	import.bytes   = bytes;
 	import.host    = host;
 	return true;
 }
 
 void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made) {
 	while (bytes != 0) {
-		const auto piece = std::min(bytes, PieceBytes - (guest & (PieceBytes - 1)));
-		Imported   import;
+		auto piece = std::min(bytes, PieceBytes - (guest & (PieceBytes - 1)));
+#ifdef _WIN32
+		constexpr uint64_t SlabBytes = uint64_t {1} << 20u;
+		const auto         host_addr = reinterpret_cast<uintptr_t>(host);
+		const auto         align     = std::max(m_alignment, PageSize);
+		piece                        = std::min(piece, SlabBytes - (host_addr & (SlabBytes - 1)));
+		uint64_t backing_base        = 0;
+		uint64_t backing_bytes       = 0;
+		uint64_t backing_token       = 0;
+		if (LibKernel::Memory::QueryHostBacking(host, &backing_base, &backing_bytes, &backing_token) &&
+		    backing_base + backing_bytes > host_addr) {
+			const auto avail = Common::AlignDown(backing_base + backing_bytes - host_addr, align);
+			if (avail != 0) piece = std::min<uint64_t>(piece, avail);
+		}
+		MEMORY_BASIC_INFORMATION mbi {};
+		if (VirtualQuery(host, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT) {
+			const auto reg_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+			if (reg_end > host_addr) {
+				const auto avail = Common::AlignDown(reg_end - host_addr, align);
+				if (avail != 0) piece = std::min<uint64_t>(piece, avail);
+			}
+		}
+#endif
+		Imported import;
 		if (ImportPiece(host, guest, piece, import)) made.push_back(import);
 		host += piece;
 		guest += piece;

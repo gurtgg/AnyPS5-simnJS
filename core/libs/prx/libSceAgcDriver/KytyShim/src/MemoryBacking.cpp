@@ -1025,6 +1025,25 @@ bool GuestViewRange(const uint8_t** base, uint64_t* guest_bytes, uint64_t* view_
 	return true;
 }
 
+bool QueryHostBacking(const void* host, uint64_t* base, uint64_t* bytes, uint64_t* token) {
+#ifdef _WIN32
+	std::uintptr_t backing_base = 0;
+	std::size_t    backing_bytes = 0;
+	std::uint64_t  backing_token = 0;
+	if (!DirectMemoryHostBacking_nid_no_patch(host, &backing_base, &backing_bytes, &backing_token)) return false;
+	if (base != nullptr) *base = static_cast<uint64_t>(backing_base);
+	if (bytes != nullptr) *bytes = static_cast<uint64_t>(backing_bytes);
+	if (token != nullptr) *token = backing_token;
+	return true;
+#else
+	(void)host;
+	(void)base;
+	(void)bytes;
+	(void)token;
+	return false;
+#endif
+}
+
 bool TryGetBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces) {
 	pieces.clear();
 	if (!ValidRange(vaddr, size) || !Shim::ViewEnabled()) return false;
