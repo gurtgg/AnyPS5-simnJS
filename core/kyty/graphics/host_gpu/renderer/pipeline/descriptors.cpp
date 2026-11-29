@@ -1310,9 +1310,13 @@ size_t RenderExecutor::TrimTableBindings() {
 		return slots;
 	}
 	constexpr uint64_t RecentPreparations = 256;
+	constexpr uint64_t RecentFrames       = 4;
+	const uint64_t     flip               = m_context.FlipNumber();
 	std::vector<std::pair<uint64_t, const void*>> candidates;
 	for (const auto& [program, state]: m_table_states) {
-		if (m_table_prepare_stamp - state.last_prepared >= RecentPreparations) {
+		const bool stale_by_tables = m_table_use_stamp - state.last_prepared >= RecentPreparations;
+		const bool stale_by_frames = flip >= state.last_flip && flip - state.last_flip >= RecentFrames;
+		if (stale_by_tables || stale_by_frames) {
 			candidates.emplace_back(state.last_prepared, program);
 		}
 	}
@@ -2474,9 +2478,10 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	if (std::ranges::any_of(program.info.images, [](const ShaderRecompiler::IR::ImageResource& image) {
 		    return image.table_capacity != 0u;
 	    })) {
-		table_state           = &m_table_states[&program];
-		table_state->compute  = program.stage == ShaderType::Compute;
-		table_state->last_prepared = stamp;
+		table_state                = &m_table_states[&program];
+		table_state->compute       = program.stage == ShaderType::Compute;
+		table_state->last_prepared = ++m_table_use_stamp;
+		table_state->last_flip     = m_context.FlipNumber();
 		prepared.table_state  = table_state;
 		prepared.tables_reused =
 		    ReuseTableBindings(program, snapshot, *table_state, stamp, prepared);

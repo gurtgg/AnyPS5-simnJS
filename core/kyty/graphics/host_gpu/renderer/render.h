@@ -437,6 +437,7 @@ private:
 		std::vector<uint64_t>                marks;
 		uint64_t                             mark_stamp = 0;
 		uint64_t                             last_prepared = 0;
+		uint64_t                             last_flip     = 0;
 		struct Checked {
 			static constexpr uint32_t None      = UINT32_MAX;
 			static constexpr uint32_t NullImage = UINT32_MAX - 1;
@@ -673,6 +674,7 @@ private:
 	size_t                                m_table_element_count = 0;
 	TableStats                            m_table_stats;
 	uint64_t                              m_table_prepare_stamp   = 0;
+	uint64_t                              m_table_use_stamp       = 0;
 	std::vector<vk::DescriptorImageInfo>  m_table_image_infos;
 	std::unordered_map<const void*, TableBindingState> m_table_states;
 	std::vector<std::pair<uint64_t, uint64_t>>         m_table_changes;
