@@ -723,6 +723,50 @@ void GenericTableArrayHeap() {
     fallback_table.images[0].table_capacity = 32768u;
     snapshot = snapshot_of(2);
     Require(!BindGenericGraphics(plan, snapshot, fallback_table, shape), "non-heap table fallback was bound");
+
+    struct EmptyTableHeap final: ImageHeapSource {
+        bool Acquire(const ImageHeapRequest& request, ImageHeapView& result) override {
+            if (!request.table) return false;
+            result = {.slots = 0x12340000ull, .slot_count = 64u, .kinds = {}};
+            return true;
+        }
+        bool AcquireList(const ImageHeapList&, ImageHeapView&) override { return false; }
+        bool NullSlots(ImageHeapView& result) override {
+            result = {.slots = 0x56780000ull, .slot_count = 4u, .kinds = {}};
+            return true;
+        }
+    };
+    const std::array<uint32_t, 4> table_desc {0x10000000u, 0x00000000u, 1024u, 0u};
+    ResourcePlan empty_plan;
+    empty_plan.stage = ShaderType::Pixel;
+    empty_plan.resource_tracking_complete = true;
+    empty_plan.srt_plan_complete = true;
+    empty_plan.srt_user_data = 4;
+    empty_plan.srt_reads.resize(4);
+    empty_plan.descriptor_sources.resize(2);
+    empty_plan.descriptor_sources[0].dword_count = 4;
+    for (size_t idx = 0; idx < 4; ++idx) empty_plan.descriptor_sources[0].dwords[idx] = Value(table_desc[idx]);
+    empty_plan.descriptor_sources[1].dword_count = 8;
+    auto& empty_indirect = empty_plan.descriptor_sources[1].indirect_descriptor.emplace();
+    empty_indirect.table_array = true;
+    empty_indirect.table_source = 0;
+    empty_indirect.table_mask = 0x1fffe0u;
+    auto& empty_img = empty_plan.info.images.emplace_back();
+    empty_img.source = 1;
+    empty_img.resource_class = ImageResourceClass::Sampled;
+    empty_img.dimension = ImageDimension::Dim2D;
+    ResourceSpecialization empty_shape;
+    Require(GenericGraphicsShape(empty_plan, empty_shape, &reason), "empty-kinds table array shape refused");
+    EmptyTableHeap empty_heap;
+    const SrtRuntime empty_runtime {
+        .user_data = table_desc,
+        .read_specialization_memory = [](void*, uint64_t, std::span<uint32_t>) { return true; },
+        .image_heap = &empty_heap,
+    };
+    ResourceSnapshot empty_snap;
+    ResourceSpecialization empty_live;
+    Require(MaterializeGenericGraphics(empty_plan, empty_runtime, empty_snap, empty_live, empty_shape),
+            "empty-kinds table array heap failed to materialize");
 }
 
 void SpeculationCoveredByRequestedLibraries() {

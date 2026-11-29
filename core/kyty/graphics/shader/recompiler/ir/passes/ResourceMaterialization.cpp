@@ -1568,7 +1568,8 @@ bool MaterializeImageTableHeap(const ResourcePlan& program,
                                const DescriptorValue& table_value, uint32_t image_index,
                                const SrtRuntime& runtime, ResourceSnapshot& snapshot,
                                ResourceSpecialization& specialization,
-                               const ImageTableSnapshot* captured = nullptr) {
+                               const ImageTableSnapshot* captured = nullptr,
+                               const FixedHeap* fixed_heap = nullptr) {
 	const auto&          root = program.info.images[image_index];
 	ShaderBufferResource table;
 	if (root.resource_class != ImageResourceClass::Sampled ||
@@ -1583,6 +1584,12 @@ bool MaterializeImageTableHeap(const ResourcePlan& program,
 	    {size > indirect.table_offset ? (size - indirect.table_offset) / 32u : 0u,
 	     uint64_t {indirect.table_mask >> 5u} + 1u, MaxIndirectDescriptorProbes});
 	if (entries == 0u) {
+		if (fixed_heap != nullptr) {
+			ImageHeapView idle;
+			if (runtime.image_heap == nullptr || !runtime.image_heap->NullSlots(idle)) return false;
+			AppendFixedHeap(snapshot.flattened_srt, snapshot.images, specialization.images, image_index, *fixed_heap, idle);
+			return true;
+		}
 		return false;
 	}
 	const auto profile = ImageTableHeapProfile(root, SamplerSkipsDegamma(program, snapshot, image_index));
@@ -1608,8 +1615,15 @@ bool MaterializeImageTableHeap(const ResourcePlan& program,
 		                                  .count = entries,
 		                                  .root  = &profile,
 		                                  .table = true},
-		                                 view) ||
-		    view.kinds.size() != 1u || !ImageTableHeapExemplar(profile, view.kinds[0])) {
+		                                 view)) {
+			return false;
+		}
+		if (fixed_heap != nullptr && view.kinds.empty()) {
+			snapshot.specialization_reads.emplace_back(base, size);
+			AppendFixedHeap(snapshot.flattened_srt, snapshot.images, specialization.images, image_index, *fixed_heap, view);
+			return true;
+		}
+		if (view.kinds.size() != 1u || !ImageTableHeapExemplar(profile, view.kinds[0])) {
 			return false;
 		}
 		snapshot.specialization_reads.emplace_back(base, size);
@@ -3621,7 +3635,10 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 		}
 		if (!use_table) {
 			if (fixed_table_heap && runtime.image_heap == nullptr) return false;
-			if (MaterializeImageTableHeap(program, indirect, table, i, observed, snapshot, specialization, captured)) continue;
+			const auto fixed_heap = fixed_table_heap ? GenericHeapViews(std::span(fixed_layout->images), i) : FixedHeap {};
+			if (MaterializeImageTableHeap(program, indirect, table, i, observed, snapshot, specialization, captured,
+			                              fixed_table_heap ? &fixed_heap : nullptr))
+				continue;
 			if (fixed_table_heap) return false;
 			if (unavailable_heap != nullptr && i < views.size() && views[i].heap) {
 				*unavailable_heap = i;
