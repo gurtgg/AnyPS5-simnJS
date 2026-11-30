@@ -1723,9 +1723,9 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 		                 how,
 		                 std::chrono::steady_clock::now().time_since_epoch().count());
 	};
-	if (natural != nullptr && program.modules.empty() &&
-	    (ShaderRecompiler::IR::ComputeFallbackFirst(program.resource_plan, program.specialization) ||
-	     !SpecializesComputeInBackground())) {
+	if (natural != nullptr &&
+	    (!SpecializesComputeInBackground() ||
+	     (program.modules.empty() && ShaderRecompiler::IR::ComputeFallbackFirst(program.resource_plan, program.specialization)))) {
 		natural->emplace(std::move(program.specialization), std::move(program.resources));
 		program.specialization = std::move(fallback);
 		program.resources      = std::move(resources);
