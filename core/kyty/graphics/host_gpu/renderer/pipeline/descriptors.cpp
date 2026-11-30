@@ -69,7 +69,7 @@ constexpr auto TableOversized = [](const auto& table) {
 	return table.elements.size() > (table.element_limit != 0u ? size_t {table.element_limit} : MaxTableElements);
 };
 
-constexpr uint64_t RuntimeStateDescriptorBudget = uint64_t {1} << 21u;
+constexpr uint64_t RuntimeStateDescriptorBudget = uint64_t {1} << 24u;
 constexpr size_t   MaxRuntimeStates             = 64;
 constexpr size_t   MaxRuntimeRingSets           = 8;
 constexpr uint32_t MinRuntimeStateCapacity      = 4096;
@@ -2722,6 +2722,7 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 		ranges.push_back({&resolution, resolution.generation, table, range.root, range.base, range.count});
 		total = std::max(total, range.base + range.count);
 		mix(reinterpret_cast<uintptr_t>(&resolution));
+		mix((uint64_t {range.base} << 32u) | range.count);
 		if (table) {
 			mix(table->base);
 			mix(table->size);
@@ -2742,7 +2743,7 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 		const auto& kept = state.ranges[i];
 		same_key = kept.resolution == ranges[i].resolution && same_table(kept.table, ranges[i].table);
 		layout   = layout && same_key && kept.generation == ranges[i].generation && kept.first == ranges[i].first &&
-		         kept.count == ranges[i].count && kept.root == ranges[i].root;
+		         kept.count == ranges[i].count;
 	}
 	if (state.built && !same_key) ReleaseRuntimeTableState(state);
 	state.last_used  = ++m_runtime_state_clock;
@@ -2832,7 +2833,7 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 		(void)ResolveTableElement(*range.resolution, value, stamp, element);
 		BindImage(element->texture.image_id, false);
 		prepared.runtime_table_images.push_back(&element->texture);
-		prepared.runtime_table_sources.push_back({&element->view, &value, range.root, element->version_slot});
+		prepared.runtime_table_sources.push_back({&element->view, &value, ranges[range_index].root, element->version_slot});
 	}
 	m_runtime_stats.slots_checked += slots.size();
 	m_runtime_stats.untouched += slots.empty() ? 1u : 0u;
@@ -4474,7 +4475,11 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
 				              range);
 			} else if (!image.Settled(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead)) {
-				prepare_image(image, image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range);
+				const std::optional<ImageSubresourceRange> target_range =
+				    (counting_tables && image.backing.subresource_states.empty())
+				        ? std::nullopt
+				        : std::optional<ImageSubresourceRange> {range};
+				prepare_image(image, image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, target_range);
 			}
 			binding.layout = image.backing.state.layout;
 		};
