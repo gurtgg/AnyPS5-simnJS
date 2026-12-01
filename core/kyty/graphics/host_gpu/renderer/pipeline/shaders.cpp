@@ -174,7 +174,7 @@ void AuditBinaryCreation(const char* kind, uint64_t variant, bool lookup, std::s
 
 constexpr uint32_t                MaxComputeBinaryCount = 16;
 constexpr uint32_t                MaxComputeBinaryBytes = 32u << 20;
-constexpr uint32_t                MinComputeBinaryWords = 50'000;
+constexpr uint32_t                MinComputeBinaryWords = 4'096;
 constexpr std::array<char, 8>     ComputeBinaryMagic {'K', 'Y', 'T', 'Y', 'C', 'B', '1', '\0'};
 std::atomic<uint64_t>             g_compute_binary_files {0};
 
