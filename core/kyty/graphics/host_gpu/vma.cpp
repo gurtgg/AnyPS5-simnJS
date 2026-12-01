@@ -470,7 +470,7 @@ uint32_t GraphicContext::NonDeviceLocalMemoryTypes() const {
 	return types;
 }
 
-static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
+static uint32_t TextureSpillTypes(const GraphicContext& graphics, uint64_t divisor = 2) {
 	if (graphics.spill_allocator == nullptr) {
 		return 0;
 	}
@@ -483,7 +483,7 @@ static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
 	for (uint32_t heap = 0; heap < limited->memoryHeapCount; ++heap) {
 		const auto limit = limited->memoryHeaps[heap].size;
 		if (limit < physical.memoryHeaps[heap].size &&
-		    budgets[heap].statistics.blockBytes >= limit - limit / 4) {
+		    budgets[heap].statistics.blockBytes >= limit / divisor) {
 			pressure = true;
 			break;
 		}
@@ -608,7 +608,10 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		uint64_t local_reuse_slack = 0;
 		const bool texture = heap_texture ||
 		                     (allocation == ImageAllocation::Texture && category != MemoryTelemetry::Kind::Depth);
-		const uint32_t pressure_spill_types = texture ? TextureSpillTypes(*this) : 0;
+		const bool depth_spill = category == MemoryTelemetry::Kind::Depth;
+		const uint32_t pressure_spill_types = texture     ? TextureSpillTypes(*this, heap_texture ? 4 : 2)
+		                                    : depth_spill ? TextureSpillTypes(*this, 2)
+		                                                  : 0;
 		if (pressure_spill_types != 0) {
 			VmaAllocationCreateInfo spill_info {};
 			spill_info.flags          = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
