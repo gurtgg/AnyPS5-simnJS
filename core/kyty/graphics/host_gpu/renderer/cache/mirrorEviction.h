@@ -115,7 +115,7 @@ struct MirrorEviction {
 	};
 
 	static void Choose(std::vector<Candidate>& candidates, std::span<const uint32_t> live, uint32_t slots, uint64_t block_bytes,
-	                   uint64_t over, std::vector<uint64_t>& out) {
+	                   uint64_t over, std::vector<uint64_t>& out, uint64_t max_bytes = MaxBytes) {
 		out.clear();
 		if (over == 0 || candidates.empty() || slots == 0 || block_bytes == 0) return;
 		const auto chunks      = live.size();
@@ -146,7 +146,7 @@ struct MirrorEviction {
 		for (const auto chunk: whole) {
 			if (reclaimed >= over) break;
 			const auto bytes = uint64_t {live[chunk]} * block_bytes;
-			if (evicted + bytes > MaxBytes) continue;
+			if (evicted + bytes > max_bytes) continue;
 			chosen[chunk] = 1;
 			reclaimed += chunk_bytes;
 			evicted += bytes;
@@ -162,7 +162,7 @@ struct MirrorEviction {
 		}
 		if (reclaimed < over) {
 			const auto missing = over - reclaimed;
-			const auto partial = std::min(missing > spare ? missing - spare : 0, MaxBytes - evicted);
+			const auto partial = std::min(missing > spare ? missing - spare : 0, max_bytes - evicted);
 			const auto count   = std::min<uint64_t>((partial + block_bytes - 1) / block_bytes, rest.size());
 			const auto left    = [&](const Candidate& candidate) -> uint32_t {
 				if (candidate.chunk >= chunks) return slots;
@@ -220,7 +220,8 @@ struct MirrorEviction {
 		          typename Trace = IgnoreTrace>
 		const std::vector<uint64_t>& Pick(uint64_t words, Bound&& bound, Device&& device, Host&& host, const UsageBitmap& used,
 		                                  uint32_t older_than, uint64_t over, uint32_t slots, uint64_t block_bytes, Settle&& settle,
-		                                  ChunkOf&& chunk_of, Chunks&& chunks, Trace&& trace = {}) {
+		                                  ChunkOf&& chunk_of, Chunks&& chunks, Trace&& trace = {},
+		                                  uint64_t max_bytes = MaxBytes) {
 			m_chosen.clear();
 			Collect(words, bound, device, host, used, older_than, m_candidates);
 			if (over == 0) std::erase_if(m_candidates, [](const Candidate& candidate) { return !candidate.host; });
@@ -241,7 +242,7 @@ struct MirrorEviction {
 				std::erase_if(m_candidates, [this](const Candidate& candidate) {
 					return candidate.chunk < m_chunks.size() && !m_chunks[candidate.chunk].local;
 				});
-				Choose(m_candidates, m_live, slots, block_bytes, over, m_pressed);
+				Choose(m_candidates, m_live, slots, block_bytes, over, m_pressed, max_bytes);
 				m_chosen.insert(m_chosen.end(), m_pressed.begin(), m_pressed.end());
 			}
 			std::sort(m_chosen.begin(), m_chosen.end());
@@ -264,6 +265,10 @@ struct MirrorEviction {
 		}
 
 		void Fold(uint32_t stamp) noexcept { m_folds[m_count++ % YoungFolds] = stamp; }
+
+		[[nodiscard]] uint32_t LastFold() const noexcept {
+			return m_count != 0 ? m_folds[(m_count - 1) % YoungFolds] : 0;
+		}
 
 		[[nodiscard]] uint32_t Cutoff(uint32_t now) const noexcept {
 			if (m_count < YoungFolds) return 0;

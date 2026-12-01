@@ -141,10 +141,16 @@ public:
 	}
 	[[nodiscard]] uint64_t OutsideBlocks() const noexcept { return m_outside_blocks; }
 	[[nodiscard]] uint64_t HostChunks() const noexcept { return m_spilled_chunks.load(std::memory_order_relaxed); }
+	[[nodiscard]] uint64_t LocalBytes() const noexcept {
+		const auto total   = m_chunk_count.load(std::memory_order_relaxed);
+		const auto spilled = m_spilled_chunks.load(std::memory_order_relaxed);
+		return total > spilled ? (total - spilled) * ChunkBytes : 0;
+	}
 	[[nodiscard]] uint64_t BoundBytes() const noexcept {
 		return m_bound_blocks.load(std::memory_order_relaxed) << m_block_bits;
 	}
 	[[nodiscard]] bool     SharedQueue() const noexcept { return m_shared_queue; }
+	[[nodiscard]] bool     CanSpillToHost() const noexcept { return m_can_spill_to_host; }
 
 	void               NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
 	void               Own(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
@@ -157,7 +163,8 @@ public:
 		uint64_t heap_target;
 	};
 	void               PickVictims(uint64_t over, uint32_t older_than, Runs& victims,
-	                               const EvictionContext* context = nullptr);
+	                               const EvictionContext* context = nullptr,
+	                               uint64_t max_bytes = MirrorEviction::MaxBytes);
 	void               FilterAgeVictims(Runs& victims) const;
 	void               Release(const Runs& runs);
 	[[nodiscard]] Wait Submit();
@@ -260,6 +267,7 @@ private:
 	uint64_t        m_device_address = 0;
 	std::string     m_description;
 	bool            m_shared_queue = false;
+	bool            m_can_spill_to_host = false;
 
 	std::unique_ptr<std::atomic<uint64_t>[]> m_bound;
 	std::unique_ptr<std::atomic<uint64_t>[]> m_ready;

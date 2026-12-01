@@ -3616,10 +3616,30 @@ void BufferCache::EvictOldBlocks() {
 	if (!m_graphics.CanReportMemoryUsage()) {
 		return;
 	}
+	const auto now_ns       = SteadyNs();
+	bool       sampled      = false;
+	const bool can_spill    = m_guest_mirror->CanSpillToHost();
+	bool       wait_unbinds = false;
 	GuestMirror::EvictionContext context {};
+	const auto filter_and_evict = [this, &wait_unbinds](GuestMirror::Runs& victims) -> uint64_t {
+		if (victims.empty()) return 0;
+		DrainHostCopies();
+		if (m_tracks_bda_uses) {
+			if (!ProcessUseBuffer(true)) return 0;
+			m_guest_mirror->FilterAgeVictims(victims);
+			if (victims.empty()) return 0;
+		}
+		EvictBlocks(victims);
+		m_guest_mirror_evictions++;
+		if (wait_unbinds) {
+			m_guest_mirror->WaitIdle();
+		}
+		return victims.size();
+	};
 	(void)m_mirror_pacer.Run(
-	    SteadyNs(),
-	    [this, &context] {
+	    now_ns,
+	    [this, &context, &sampled] {
+		    sampled = true;
 		    const auto local = m_graphics.GetLocalMemoryUsage();
 		    context = {Frame(), local.usage, local.target};
 		    return MirrorEviction::Memory {local.usage, local.target, local.taken, m_guest_mirror->HostChunks()};
@@ -3628,18 +3648,20 @@ void BufferCache::EvictOldBlocks() {
 		    m_guest_mirror->PickVictims(over, older_than, m_victims, &context);
 		    return m_victims;
 	    },
-	    [this](GuestMirror::Runs& victims) -> uint64_t {
-		    if (victims.empty()) return 0;
-		    DrainHostCopies();
-		    if (m_tracks_bda_uses) {
-			    if (!ProcessUseBuffer(true)) return 0;
-			    m_guest_mirror->FilterAgeVictims(victims);
-			    if (victims.empty()) return 0;
-		    }
-		    EvictBlocks(victims);
-		    m_guest_mirror_evictions++;
-		    return victims.size();
-	    });
+	    filter_and_evict);
+	if (sampled && !can_spill && m_mirror_pacer.Pressured()) {
+		const auto local        = m_graphics.GetLocalMemoryUsage();
+		const auto mirror_bytes = m_guest_mirror->LocalBytes();
+		const auto mirror_cap   = std::min<uint64_t>(local.target / 3, uint64_t {1536} << 20u);
+		const auto cutoff       = m_mirror_pacer.LastFold();
+		if (mirror_bytes > mirror_cap && cutoff != 0 && local.usage > local.target) {
+			const auto excess = mirror_bytes - mirror_cap;
+			wait_unbinds      = true;
+			context           = {Frame(), local.usage, local.target};
+			m_guest_mirror->PickVictims(excess, cutoff, m_victims, &context, MirrorEviction::MaxBytes);
+			(void)filter_and_evict(m_victims);
+		}
+	}
 }
 
 void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {

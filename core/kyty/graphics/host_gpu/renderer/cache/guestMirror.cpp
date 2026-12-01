@@ -423,6 +423,11 @@ bool GuestMirror::CreateBuffer() {
 	m_block_bits     = std::max<uint32_t>(
         MinBlockBits, static_cast<uint32_t>(std::bit_width(std::max<uint64_t>(requirements.alignment, 1)) - 1));
 	m_memory_types = requirements.memoryTypeBits;
+	uint32_t host_types = 0;
+	for (uint32_t type = 0; type < VK_MAX_MEMORY_TYPES; type++) {
+		if ((m_memory_types >> type & 1u) != 0 && !m_graphics.IsLocalMemoryType(type)) host_types |= 1u << type;
+	}
+	m_can_spill_to_host = host_types != 0 && m_graphics.spill_allocator != nullptr;
 	const vk::FenceCreateInfo         fence_info {};
 	vk::SemaphoreTypeCreateInfo       timeline {.semaphoreType = vk::SemaphoreType::eTimeline, .initialValue = 0};
 	const vk::SemaphoreCreateInfo     semaphore_info {.pNext = &timeline};
@@ -607,7 +612,8 @@ void GuestMirror::StopResidencyTrace(const char* reason) noexcept {
 	ResidencyTraceLimit(m_residency_trace, reason);
 }
 
-void GuestMirror::PickVictims(uint64_t over, uint32_t older_than, Runs& victims, const EvictionContext* context) {
+void GuestMirror::PickVictims(uint64_t over, uint32_t older_than, Runs& victims, const EvictionContext* context,
+                              uint64_t max_bytes) {
 	victims.clear();
 	if (m_size == 0) return;
 	const auto  slots  = static_cast<uint32_t>(std::max<uint64_t>(ChunkBytes >> m_block_bits, 1));
@@ -661,7 +667,8 @@ void GuestMirror::PickVictims(uint64_t over, uint32_t older_than, Runs& victims,
 			    decision.Append("{}[{},{}]", index == 0 ? "" : ",", chunks[index].live, chunks[index].local);
 		    }
 		    decision.Append("],\"chosen\":[");
-	    });
+	    },
+	    max_bytes);
 	if (trace_buffer) {
 		for (size_t index = 0; index < chosen.size(); index++) {
 			decision.Append("{}{}", index == 0 ? "" : ",", chosen[index]);
