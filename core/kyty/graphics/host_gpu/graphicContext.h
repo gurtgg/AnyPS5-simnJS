@@ -50,6 +50,7 @@ struct GraphicContext {
 	VmaAllocator                       spill_allocator                       = nullptr;
 	std::unique_ptr<DriverMemoryReport> driver_memory_report;
 	bool                               memory_budget_ext_enabled             = false;
+	bool                               memory_priority_ext_enabled           = false;
 	bool                               external_memory_host_enabled          = false;
 	uint64_t                           host_pointer_alignment                = 0;
 	bool                               compute_subgroup_size_control_enabled = false;

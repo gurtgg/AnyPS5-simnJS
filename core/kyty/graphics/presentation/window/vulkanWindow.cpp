@@ -509,6 +509,17 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		}
 	}
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+	vk::PhysicalDeviceMemoryPriorityFeaturesEXT memory_priority_feature {};
+	if (HasExtension(available_extensions, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
+		vk::PhysicalDeviceFeatures2 query {.pNext = &memory_priority_feature};
+		physical_device.getFeatures2(&query);
+		if (memory_priority_feature.memoryPriority) {
+			add(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+			graphics.memory_priority_ext_enabled = true;
+		}
+	}
+	std::fprintf(stderr, "Vulkan memory priority: priority=%s pageable=false\n",
+	             graphics.memory_priority_ext_enabled ? "true" : "false");
 	if (add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
 		vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceExternalMemoryHostPropertiesEXT> host_properties;
 		physical_device.getProperties2(&host_properties.get<vk::PhysicalDeviceProperties2>());
@@ -986,6 +997,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		auto& device_info = create.get<vk::DeviceCreateInfo>();
 		presentation.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext = &presentation;
+	}
+	if (graphics.memory_priority_ext_enabled) {
+		auto& device_info = create.get<vk::DeviceCreateInfo>();
+		memory_priority_feature.memoryPriority = VK_TRUE;
+		memory_priority_feature.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext = &memory_priority_feature;
 	}
 	vk::DeviceDeviceMemoryReportCreateInfoEXT report {};
 	if (report_feature.deviceMemoryReport) {

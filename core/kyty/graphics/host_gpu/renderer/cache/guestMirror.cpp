@@ -909,6 +909,7 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 	VmaAllocationCreateInfo allocation {};
 	allocation.flags          = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
 	allocation.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	allocation.priority       = m_graphics.memory_priority_ext_enabled ? 0.5f : 0.0f;
 	Chunk chunk {.allocator = m_graphics.allocator};
 	VmaAllocationInfo info {};
 	auto result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -917,6 +918,7 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 		host.memoryTypeBits = host_types;
 		auto host_allocation = allocation;
 		host_allocation.preferredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+		host_allocation.priority       = m_graphics.memory_priority_ext_enabled ? 0.1f : 0.0f;
 		result = vmaAllocateMemory(m_graphics.spill_allocator, &host, &host_allocation, &chunk.allocation, &info);
 		if (result == VK_SUCCESS) chunk.allocator = m_graphics.spill_allocator;
 	}
@@ -924,6 +926,7 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 	if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && m_graphics.spill_allocator != nullptr) {
 		chunk.allocator = m_graphics.spill_allocator;
 		allocation.preferredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+		allocation.priority       = m_graphics.memory_priority_ext_enabled ? 0.1f : 0.0f;
 		result = vmaAllocateMemory(chunk.allocator, &requirements, &allocation, &chunk.allocation, &info);
 	}
 	if (result != VK_SUCCESS) {

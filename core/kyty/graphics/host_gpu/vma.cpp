@@ -253,6 +253,9 @@ bool GraphicContext::CreateAllocator() {
 	if (memory_budget_ext_enabled) {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
+	if (memory_priority_ext_enabled) {
+		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT;
+	}
 	info.preferredLargeHeapBlockSize = LargeHeapBlockSize;
 	const auto heap_limits = HeapSizeLimits(*this);
 	info.pHeapSizeLimit    = heap_limits.data();
@@ -564,15 +567,21 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
 	image.spilled = false;
 
-	VmaAllocationCreateInfo alloc_info {};
-	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
-	alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-
-	vk::Image::CType native_image = VK_NULL_HANDLE;
 	const bool heap_texture = allocation == ImageAllocation::HeapTexture;
 	const auto category = (image_info.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment)
 	                          ? MemoryTelemetry::Kind::Depth
 	                          : heap_texture ? MemoryTelemetry::Kind::HeapTexture : MemoryTelemetry::Kind::Texture;
+	const bool  render_or_depth = category == MemoryTelemetry::Kind::Depth ||
+	                              static_cast<bool>(image_info.usage & vk::ImageUsageFlagBits::eColorAttachment);
+	const float main_priority   = render_or_depth ? 1.0f : heap_texture ? 0.2f : 0.35f;
+	const float spill_priority  = render_or_depth ? 0.5f : 0.1f;
+
+	VmaAllocationCreateInfo alloc_info {};
+	alloc_info.flags    = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+	alloc_info.usage    = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	alloc_info.priority = memory_priority_ext_enabled ? main_priority : 0.0f;
+
+	vk::Image::CType native_image = VK_NULL_HANDLE;
 	if (Recyclable(image_info)) {
 		std::lock_guard lock(g_recycled_mutex);
 		const auto      found =
@@ -614,6 +623,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			spill_info.flags          = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 			spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 			spill_info.memoryTypeBits = pressure_spill_types;
+			spill_info.priority       = memory_priority_ext_enabled ? spill_priority : 0.0f;
 			pressure_spill_result =
 			    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
 			result = static_cast<vk::Result>(pressure_spill_result);
@@ -635,6 +645,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			VmaAllocationCreateInfo spill_info {};
 			spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 			spill_info.memoryTypeBits = host_fallback_types;
+			spill_info.priority       = memory_priority_ext_enabled ? spill_priority : 0.0f;
 			if (host_fallback_types != 0) {
 				host_fallback_result =
 				    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
@@ -673,6 +684,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 					                         : VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 					spill_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 					spill_info.memoryTypeBits = reuse ? local_reuse_types : local_fallback_types;
+					spill_info.priority = memory_priority_ext_enabled ? main_priority : 0.0f;
 					const auto local_result =
 					    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
 					(reuse ? local_reuse_result : local_fallback_result) = local_result;

@@ -143,6 +143,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 			     spilled_size);
 		}
 	};
+	const float buffer_priority =
+	    (category == MemoryTelemetry::Kind::Stream || category == MemoryTelemetry::Kind::Tiling) ? 1.0f
+	    : device_usage                                                                           ? 0.6f
+	                                                                                             : 0.2f;
+	allocation_info.priority = graphics.memory_priority_ext_enabled ? buffer_priority : 0.0f;
 	const auto try_host_spill = [&](VkBuffer* buffer, VmaAllocation* allocation,
 	                                VmaAllocationInfo* info) {
 		VmaAllocationCreateInfo spill_info = allocation_info;
@@ -152,6 +157,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		spill_info.requiredFlags           = 0;
 		spill_info.preferredFlags          = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 		spill_info.pool                    = VK_NULL_HANDLE;
+		spill_info.priority                = graphics.memory_priority_ext_enabled ? 0.2f : 0.0f;
 		auto spill_result = static_cast<vk::Result>(vmaCreateBuffer(
 		    graphics.spill_allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &spill_info,
 		    buffer, allocation, info));
