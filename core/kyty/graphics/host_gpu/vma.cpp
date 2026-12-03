@@ -412,6 +412,51 @@ bool GraphicContext::LocalMemoryCrowded() const {
 	return local.usage - std::min(local.usage, space) >= HeapImageThreshold(local.target);
 }
 
+bool GraphicContext::PreferEarlyHostSpill() const noexcept {
+	if (allocator == nullptr || spill_allocator == nullptr ||
+	    physical_device_properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu) {
+		return false;
+	}
+	uint64_t local_size = 0;
+	uint64_t host_size  = 0;
+	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; ++heap) {
+		const auto& properties = physical_device_memory_properties.memoryHeaps[heap];
+		if (properties.flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+			local_size += properties.size;
+		} else {
+			host_size += properties.size;
+		}
+	}
+	if (local_size == 0 || local_size > (8ull << 30u) || host_size < local_size * 2) {
+		return false;
+	}
+	if (CanReportMemoryUsage()) {
+		const auto local = GetLocalMemoryUsage();
+		if (local.target != 0 && local.usage >= local.target / 2) {
+			return true;
+		}
+	}
+	const VkPhysicalDeviceMemoryProperties* limited = nullptr;
+	vmaGetMemoryProperties(allocator, &limited);
+	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+	vmaGetHeapBudgets(allocator, budgets);
+	const auto& physical = physical_device_memory_properties;
+	const uint32_t heap_count =
+	    limited != nullptr ? std::min(limited->memoryHeapCount, physical.memoryHeapCount)
+	                       : physical.memoryHeapCount;
+	for (uint32_t heap = 0; heap < heap_count; ++heap) {
+		if (!(physical.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
+			continue;
+		}
+		const uint64_t limit =
+		    limited != nullptr ? limited->memoryHeaps[heap].size : physical.memoryHeaps[heap].size;
+		if (limit != 0 && budgets[heap].statistics.blockBytes >= limit / 4) {
+			return true;
+		}
+	}
+	return false;
+}
+
 uint64_t GraphicContext::GetTotalMemoryBudget() const {
 	if (m_memory_override_enabled) {
 		return m_memory_budget_override;
@@ -476,6 +521,9 @@ uint32_t GraphicContext::NonDeviceLocalMemoryTypes() const {
 static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
 	if (graphics.spill_allocator == nullptr) {
 		return 0;
+	}
+	if (graphics.PreferEarlyHostSpill()) {
+		return graphics.NonDeviceLocalMemoryTypes();
 	}
 	const VkPhysicalDeviceMemoryProperties* limited = nullptr;
 	vmaGetMemoryProperties(graphics.allocator, &limited);

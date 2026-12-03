@@ -136,6 +136,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 			}
 		}
 	}
+	if (!spill_first && non_device_local_types != 0 && usage == MemoryUsage::DeviceLocal &&
+	    category != MemoryTelemetry::Kind::Stream && category != MemoryTelemetry::Kind::Tiling &&
+	    graphics.PreferEarlyHostSpill()) {
+		spill_first = true;
+	}
 	const auto log_spill = [](uint64_t spilled_size) {
 		static std::atomic<uint32_t> reported {0};
 		if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
