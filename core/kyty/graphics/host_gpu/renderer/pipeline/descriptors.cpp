@@ -4831,20 +4831,24 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
-	auto&       cache         = m_context.GetBufferCache();
-	auto&       queries       = m_context.GetOcclusionQueries();
-	const auto  cur_tick      = m_context.GetCommandScheduler().CurrentTick();
-	const auto  cur_mapping   = m_context.MappingEpoch();
-	const auto  cur_backing   = LibKernel::Memory::BackingEpoch();
-	const auto  stream_handle = cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
-	if (!m_draw_buffer_views_on &&
+	auto&       cache            = m_context.GetBufferCache();
+	auto&       queries          = m_context.GetOcclusionQueries();
+	const auto  cur_tick         = m_context.GetCommandScheduler().CurrentTick();
+	const auto  cur_mapping      = m_context.MappingEpoch();
+	const auto  cur_backing      = LibKernel::Memory::BackingEpoch();
+	const auto  cur_registration = cache.RegistrationEpoch();
+	const bool  compute_stage    = program.stage == ShaderType::Compute && !m_draw_buffer_views_on;
+	const auto  stream_handle    = cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
+	if (compute_stage &&
 	    (cur_tick != m_compute_buffer_view_tick || cur_mapping != m_compute_buffer_view_mapping ||
-	     cur_backing != m_compute_buffer_view_backing)) {
-		m_compute_buffer_views        = {};
-		m_compute_buffer_view_way     = {};
-		m_compute_buffer_view_tick    = cur_tick;
-		m_compute_buffer_view_mapping = cur_mapping;
-		m_compute_buffer_view_backing = cur_backing;
+	     cur_backing != m_compute_buffer_view_backing ||
+	     cur_registration != m_compute_buffer_view_registration)) {
+		m_compute_buffer_views             = {};
+		m_compute_buffer_view_way          = {};
+		m_compute_buffer_view_tick         = cur_tick;
+		m_compute_buffer_view_mapping      = cur_mapping;
+		m_compute_buffer_view_backing      = cur_backing;
+		m_compute_buffer_view_registration = cur_registration;
 	}
 	for (size_t i = 0; i < program.info.buffers.size(); ++i) {
 		const auto& resource = program.info.buffers[i];
@@ -4886,37 +4890,37 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 				reach = BufferReachRange(program, i, snapshot, source, *dispatch);
 				if (reach && source.size >= BufferReachNotice) NoteBufferReach(program, i, source, *reach);
 			}
-			const bool use_compute_cache = !m_draw_buffer_views_on && !resource.written &&
-			                               resource.proven_writes.empty() && source.address != 0 && source.size != 0 &&
-			                               !queries.MayPrepareRead(source.address, source.size);
+			const uint64_t reach_addr = reach ? reach->address : 0u;
+			const uint64_t reach_size = reach ? reach->size : 0u;
+			const uint64_t lookup_addr = reach ? reach_addr : source.address;
+			const uint64_t lookup_size = reach ? reach_size : source.size;
+			const bool     use_compute_cache = compute_stage && !resource.written &&
+			                                   resource.proven_writes.empty() && source.address != 0 &&
+			                                   source.size != 0 &&
+			                                   GuestRange {lookup_addr, lookup_size}.Valid() &&
+			                                   !queries.MayPrepareRead(source.address, source.size);
 			ComputeBufferView* compute_hit = nullptr;
 			size_t             compute_set = 0;
-			uint64_t           lookup_addr = source.address;
-			uint64_t           lookup_size = source.size;
 			uint64_t           cpu_epoch   = 0;
 			uint64_t           gpu_epoch   = 0;
 			if (use_compute_cache) {
-				const uint64_t reach_addr = reach ? reach->address : 0u;
-				const uint64_t reach_size = reach ? reach->size : 0u;
-				if (reach) {
-					lookup_addr = reach_addr;
-					lookup_size = reach_size;
-				}
-				cache.MaterializeWaitLabels(lookup_addr, lookup_size);
-				cpu_epoch = cache.CpuDirtyEpoch(lookup_addr, lookup_size);
-				gpu_epoch = cache.GpuWriteGeneration();
 				const uint64_t hash =
 				    (source.address >> 4) ^ (source.size >> 4) ^ (reach_addr >> 4) ^ (uint64_t {flags} * 0x9e3779b97f4a7c15ull);
 				compute_set = static_cast<size_t>((hash ^ (hash >> 16)) & (ComputeBufferViewSets - 1));
-				for (auto& entry: m_compute_buffer_views[compute_set]) {
-					if (entry.address == source.address && entry.size == source.size &&
-					    entry.reach_address == reach_addr && entry.reach_size == reach_size &&
-					    entry.flags == flags && entry.cpu_epoch == cpu_epoch &&
-					    (entry.gpu_epoch == gpu_epoch ||
-					     cache.GpuUnwrittenSince(entry.gpu_epoch, lookup_addr, lookup_size))) {
-						entry.gpu_epoch = gpu_epoch;
-						compute_hit     = &entry;
-						break;
+				cache.MaterializeWaitLabels(lookup_addr, lookup_size);
+				if (!cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
+					cpu_epoch = cache.CpuDirtyEpoch(lookup_addr, lookup_size);
+					gpu_epoch = cache.GpuWriteGeneration();
+					for (auto& entry: m_compute_buffer_views[compute_set]) {
+						if (entry.address == source.address && entry.size == source.size &&
+						    entry.reach_address == reach_addr && entry.reach_size == reach_size &&
+						    entry.flags == flags && entry.cpu_epoch == cpu_epoch &&
+						    (entry.gpu_epoch == gpu_epoch ||
+						     cache.GpuUnwrittenSince(entry.gpu_epoch, lookup_addr, lookup_size))) {
+							entry.gpu_epoch = gpu_epoch;
+							compute_hit     = &entry;
+							break;
+						}
 					}
 				}
 			}
@@ -4933,16 +4937,17 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 				}
 				prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, invocations_x,
 				                                             use_proven_writes, reach);
-				if (use_compute_cache && prepared.buffers[index].buffer != stream_handle) {
+				if (use_compute_cache && prepared.buffers[index].buffer != stream_handle &&
+				    !cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
 					const uint8_t way = m_compute_buffer_view_way[compute_set] & 1u;
 					m_compute_buffer_view_way[compute_set] = static_cast<uint8_t>(way ^ 1u);
 					m_compute_buffer_views[compute_set][way] = {
 					    .address       = source.address,
 					    .size          = source.size,
-					    .reach_address = reach ? reach->address : 0u,
-					    .reach_size    = reach ? reach->size : 0u,
-					    .gpu_epoch     = gpu_epoch,
-					    .cpu_epoch     = cpu_epoch,
+					    .reach_address = reach_addr,
+					    .reach_size    = reach_size,
+					    .gpu_epoch     = cache.GpuWriteGeneration(),
+					    .cpu_epoch     = cache.CpuDirtyEpoch(lookup_addr, lookup_size),
 					    .flags         = flags,
 					    .offset        = buffer_offset,
 					    .view          = prepared.buffers[index],

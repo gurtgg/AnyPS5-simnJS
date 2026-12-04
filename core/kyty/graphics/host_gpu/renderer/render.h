@@ -714,9 +714,10 @@ private:
 	static constexpr size_t                           ComputeBufferViewSets = 32;
 	std::array<std::array<ComputeBufferView, 2>, ComputeBufferViewSets> m_compute_buffer_views {};
 	std::array<uint8_t, ComputeBufferViewSets>        m_compute_buffer_view_way {};
-	uint64_t                                          m_compute_buffer_view_tick    = UINT64_MAX;
-	uint64_t                                          m_compute_buffer_view_mapping = 0;
-	uint64_t                                          m_compute_buffer_view_backing = 0;
+	uint64_t                                          m_compute_buffer_view_tick         = UINT64_MAX;
+	uint64_t                                          m_compute_buffer_view_mapping      = 0;
+	uint64_t                                          m_compute_buffer_view_backing      = 0;
+	uint64_t                                          m_compute_buffer_view_registration = 0;
 	struct DrawStreamRead {
 		uint64_t address = 0;
 		uint64_t size    = 0;
