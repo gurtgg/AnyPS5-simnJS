@@ -1050,14 +1050,26 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 		m_live_slots += count;
 		return {m_current_chunk, first, count};
 	}
-	const auto take = [this](std::vector<Slot>& free) -> Grant {
-		const auto slot = free.back();
-		free.pop_back();
-		m_chunks[slot.chunk].used++;
+	const auto take = [this](bool want_local) -> Grant {
+		uint32_t best      = UINT32_MAX;
+		uint32_t best_used = 0;
+		for (uint32_t i = 0; i < m_chunks.size(); i++) {
+			const auto& chunk = m_chunks[i];
+			if (chunk.memory && chunk.local == want_local && !chunk.free_slots.empty() &&
+			    (best == UINT32_MAX || chunk.used > best_used)) {
+				best      = i;
+				best_used = chunk.used;
+			}
+		}
+		if (best == UINT32_MAX) return {};
+		auto&      chunk = m_chunks[best];
+		const auto index = chunk.free_slots.back();
+		chunk.free_slots.pop_back();
+		chunk.used++;
 		m_live_slots++;
-		return {slot.chunk, slot.index, 1};
+		return {best, index, 1};
 	};
-	if (!m_free_slots.empty()) return take(m_free_slots);
+	if (const auto grant = take(true); grant.count != 0) return grant;
 	const VkMemoryRequirements requirements {.size = uint64_t {slots} << m_block_bits, .alignment = BlockSize(),
 	                                         .memoryTypeBits = m_memory_types};
 	uint32_t host_types = 0;
@@ -1070,7 +1082,9 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 		const auto sample = m_graphics.GetLocalMemoryUsage();
 		local = m_admission.Local({sample.usage, sample.target, sample.taken}, requirements.size, static_cast<int64_t>(Now()));
 	}
-	if ((!can_spill || !local) && !m_spill_slots.empty()) return take(m_spill_slots);
+	if (!can_spill || !local) {
+		if (const auto grant = take(false); grant.count != 0) return grant;
+	}
 	VmaAllocationCreateInfo allocation {};
 	allocation.flags          = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
 	allocation.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -1240,7 +1254,7 @@ uint64_t GuestMirror::UnrequestedBytes(uint64_t vaddr, uint64_t size) const noex
 }
 
 void GuestMirror::PickCold(uint64_t bytes, uint32_t older_than, Runs& victims,
-                           const std::function<bool(uint64_t)>& eligible) const {
+                           const std::function<bool(uint64_t)>& eligible) {
 	victims.clear();
 	if (m_size == 0 || bytes == 0 || older_than == 0) return;
 	std::vector<MirrorEviction::Candidate> candidates;
@@ -1248,14 +1262,52 @@ void GuestMirror::PickCold(uint64_t bytes, uint32_t older_than, Runs& victims,
 	    m_words, [this](uint64_t word) { return m_bound[word].load(std::memory_order_acquire); },
 	    [this](uint64_t word) { return m_device[word]; }, [this](uint64_t word) { return m_host[word].load(std::memory_order_acquire); },
 	    m_used, older_than, candidates);
-	std::sort(candidates.begin(), candidates.end(), [](const MirrorEviction::Candidate& a, const MirrorEviction::Candidate& b) {
-		return a.age != b.age ? a.age < b.age : a.block < b.block;
+	std::erase_if(candidates, [&](const MirrorEviction::Candidate& candidate) {
+		return !eligible(m_base + (candidate.block << m_block_bits));
+	});
+	if (candidates.empty()) return;
+	m_settles.fetch_add(1, std::memory_order_relaxed);
+	WaitIdle();
+	const auto chunks = m_chunks.size();
+	std::vector<uint32_t> picked(chunks, 0);
+	std::vector<uint32_t> chunk_age(chunks, UINT32_MAX);
+	for (auto& candidate: candidates) {
+		const auto found = m_block_slots.find(candidate.block);
+		candidate.chunk  = found == m_block_slots.end() ? MirrorEviction::NoChunk : found->second.chunk;
+		if (candidate.chunk < chunks) {
+			picked[candidate.chunk]++;
+			chunk_age[candidate.chunk] = std::min(chunk_age[candidate.chunk], candidate.age);
+		}
+	}
+	const auto left = [&](const MirrorEviction::Candidate& candidate) -> uint32_t {
+		if (candidate.chunk >= chunks || !m_chunks[candidate.chunk].memory) return UINT32_MAX;
+		const auto used = m_chunks[candidate.chunk].used;
+		return used - std::min(used, picked[candidate.chunk]);
+	};
+	const auto group_age = [&](const MirrorEviction::Candidate& candidate) -> uint32_t {
+		return candidate.chunk < chunks ? chunk_age[candidate.chunk] : candidate.age;
+	};
+	std::sort(candidates.begin(), candidates.end(), [&](const MirrorEviction::Candidate& a, const MirrorEviction::Candidate& b) {
+		if (a.device != b.device) return !a.device;
+		const auto la = left(a);
+		const auto lb = left(b);
+		const bool wa = la == 0;
+		const bool wb = lb == 0;
+		if (wa != wb) return wa;
+		if (la != lb) return la < lb;
+		const auto ga = group_age(a);
+		const auto gb = group_age(b);
+		if (ga != gb) return ga < gb;
+		if (a.chunk != b.chunk) return a.chunk < b.chunk;
+		if (a.age != b.age) return a.age < b.age;
+		return a.block < b.block;
 	});
 	const auto wanted = (bytes + BlockSize() - 1) >> m_block_bits;
 	std::vector<uint64_t> chosen;
+	chosen.reserve(std::min<size_t>(wanted, candidates.size()));
 	for (const auto& candidate: candidates) {
 		if (chosen.size() >= wanted) break;
-		if (eligible(m_base + (candidate.block << m_block_bits))) chosen.push_back(candidate.block);
+		chosen.push_back(candidate.block);
 	}
 	std::sort(chosen.begin(), chosen.end());
 	for (const auto block: chosen) {
@@ -1390,7 +1442,6 @@ void GuestMirror::Unbind(const Command& command) {
 			blocks++;
 		}
 	}
-	std::vector<bool> emptied(m_chunks.size(), false);
 	const auto        chunk_bytes = std::max<uint64_t>(ChunkBytes >> m_block_bits, 1) << m_block_bits;
 	uint64_t          freed       = 0;
 	uint64_t          host_freed  = 0;
@@ -1405,15 +1456,12 @@ void GuestMirror::Unbind(const Command& command) {
 				m_spilled_chunks.fetch_sub(1, std::memory_order_relaxed);
 				host_freed += chunk_bytes;
 			}
-			chunk          = {};
-			emptied[index] = true;
+			chunk = {};
 			m_free_chunks.push_back(index);
 			m_chunk_count.fetch_sub(1, std::memory_order_relaxed);
 			if (m_current_chunk == index) m_current_chunk = UINT32_MAX;
 		}
 	}
-	std::erase_if(m_free_slots, [&](const Slot& slot) { return emptied[slot.chunk]; });
-	std::erase_if(m_spill_slots, [&](const Slot& slot) { return emptied[slot.chunk]; });
 	if (freed != 0) m_admission.Freed(freed, static_cast<int64_t>(Now()));
 	m_unbound_blocks.fetch_add(blocks, std::memory_order_relaxed);
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::MirrorUnboundKib, (blocks << m_block_bits) >> 10u);
@@ -1426,9 +1474,10 @@ void GuestMirror::Unbind(const Command& command) {
 }
 
 void GuestMirror::Free(Slot slot) {
-	m_chunks[slot.chunk].used--;
+	auto& chunk = m_chunks[slot.chunk];
+	chunk.used--;
 	m_live_slots--;
-	(m_chunks[slot.chunk].local ? m_free_slots : m_spill_slots).push_back(slot);
+	chunk.free_slots.push_back(slot.index);
 }
 
 void GuestMirror::Execute(std::span<const vk::SparseMemoryBind> binds, const char* what, uint64_t signal) {
@@ -1559,8 +1608,6 @@ GuestMirror::TeardownStats GuestMirror::Teardown() {
 	stats.unbind_ns = Now() - unbind_start;
 	stats.blocks    = blocks.size();
 	m_block_slots.clear();
-	m_free_slots.clear();
-	m_spill_slots.clear();
 	m_free_chunks.clear();
 	m_current_chunk = UINT32_MAX;
 	const auto free_start = Now();

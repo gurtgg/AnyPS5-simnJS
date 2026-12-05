@@ -48,7 +48,7 @@ public:
 	static constexpr uint64_t LargestSize     = 864 * GiB;
 	static constexpr uint64_t Headroom        = 96 * GiB;
 	static constexpr uint32_t MinBlockBits    = 16;
-	static constexpr uint64_t ChunkBytes      = uint64_t {32} << 20u;
+	static constexpr uint64_t ChunkBytes      = uint64_t {8} << 20u;
 	static constexpr uint32_t PageBits        = 14;
 	static constexpr size_t   MaxBindsPerCall = 256;
 
@@ -208,7 +208,7 @@ public:
 	[[nodiscard]] Runs     TakeSpoiled();
 	[[nodiscard]] uint64_t UnrequestedBytes(uint64_t vaddr, uint64_t size) const noexcept;
 	void                   PickCold(uint64_t bytes, uint32_t older_than, Runs& victims,
-	                                const std::function<bool(uint64_t)>& eligible) const;
+	                                const std::function<bool(uint64_t)>& eligible);
 	static void            LimitBlocksForTest(uint64_t blocks) noexcept { s_test_block_limit.store(blocks, std::memory_order_relaxed); }
 
 	void               NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
@@ -252,12 +252,13 @@ private:
 	};
 	struct Chunk {
 		MemoryTelemetry::Allocation charge;
-		vk::DeviceMemory memory     = nullptr;
-		VmaAllocator     allocator  = nullptr;
-		VmaAllocation    allocation = nullptr;
-		uint32_t         used   = 0;
-		uint32_t         next   = 0;
-		bool             local  = true;
+		vk::DeviceMemory      memory     = nullptr;
+		VmaAllocator          allocator  = nullptr;
+		VmaAllocation         allocation = nullptr;
+		uint32_t              used       = 0;
+		uint32_t              next       = 0;
+		bool                  local      = true;
+		std::vector<uint32_t> free_slots;
 	};
 	struct Slot {
 		uint32_t chunk = 0;
@@ -353,8 +354,6 @@ private:
 	vk::Semaphore                      m_semaphore = nullptr;
 	std::vector<Chunk>                 m_chunks;
 	uint32_t                           m_current_chunk = UINT32_MAX;
-	std::vector<Slot>                  m_free_slots;
-	std::vector<Slot>                  m_spill_slots;
 	std::vector<uint32_t>              m_free_chunks;
 	uint64_t                           m_live_slots = 0;
 	VkResult                           m_last_failure = VK_SUCCESS;

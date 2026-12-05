@@ -4437,10 +4437,11 @@ uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char
 
 void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
 	if (!m_graphics.CanReportMemoryUsage()) return;
-	const bool cumulative = m_admit_fresh_bytes >= GuestMirror::ChunkBytes;
-	if (size < GuestMirror::ChunkBytes && !cumulative) return;
+	constexpr uint64_t AdmitThreshold = 32 * MiB;
+	const bool cumulative = m_admit_fresh_bytes >= AdmitThreshold;
+	if (size < AdmitThreshold && !cumulative) return;
 	const auto growth = m_guest_mirror->UnrequestedBytes(vaddr, size);
-	if (growth < GuestMirror::ChunkBytes && !cumulative) return;
+	if (growth < AdmitThreshold && !cumulative) return;
 	m_admit_fresh_bytes = 0;
 	const auto local    = m_graphics.GetLocalMemoryUsage();
 	const auto ceiling  = local.target != 0 ? std::min(local.target, local.budget) : local.budget;
@@ -4448,7 +4449,7 @@ void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
 	const auto wanted = local.usage + growth + MirrorEviction::Margin;
 	if (wanted <= ceiling) return;
 	const auto  over   = wanted - ceiling;
-	const char* reason = growth < GuestMirror::ChunkBytes ? "cumulative mirror growth" : "a large request";
+	const char* reason = growth < AdmitThreshold ? "cumulative mirror growth" : "a large request";
 	const auto  cold   = GiveBackColdBlocks(over, reason);
 	const auto  given  = cold + (cold < over ? GiveBackBlocks(over - cold, m_mirror_pacer.Recent(),
 	                                                          "clean blocks unused since the frame before", reason)
