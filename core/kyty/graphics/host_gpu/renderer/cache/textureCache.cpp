@@ -5566,8 +5566,11 @@ void TextureCache::ProtectPendingImageWriteBacks(uint64_t address, uint64_t size
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	DropPendingMetaClears(address, size);
+	if (!GuestRange {address, 1}.Valid() || !MayHoldRegisteredPages(address, 1)) {
+		return;
+	}
 	Common::ScopedLock lock {m_lock};
-	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+	ForEachImageInRegion(address, 1, [&](ImageId, Image& image) {
 		if (image.info.data.address != address) {
 			return;
 		}
@@ -5709,7 +5712,8 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 }
 
 bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size, bool include_depth_aliases) {
-	if (!GuestRange {address, size}.Valid() || !MayHoldRegisteredPages(address, size)) {
+	if (!GuestRange {address, size}.Valid() ||
+	    !(include_depth_aliases ? MayHoldRegisteredPages(address, size) : MayHoldGpuModifiedImages(address, size))) {
 		return false;
 	}
 	Common::ScopedLock lock {m_lock};

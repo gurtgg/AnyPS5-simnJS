@@ -928,17 +928,24 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 #else
 		const bool header = false;
 #endif
-		if (gpu_copies && (header || (page.owned && page.backing != nullptr &&
-		                              Libs::LibKernel::Memory::HasGpuWrittenBytes(load.address, bytes)))) {
+		const bool has_ahead_writes = !t_ahead_guest_writes.writes.empty();
+		const bool gpu_dirty =
+		    page.owned && page.backing != nullptr && Libs::LibKernel::Memory::HasGpuWrittenBytes(load.address, bytes);
+		if (gpu_copies && (header || gpu_dirty)) {
 			resources[load.stage].gpu_flat_loads.push_back({load.address, load.slot, load.count});
 #if defined(ANYPS5_KYTY)
 			if (load.deferred) m_deferred_gpu_words += load.count;
 #endif
 			continue;
 		}
-		if (t_ahead_guest_writes.Overlaps(load.address, bytes) ||
+		if ((has_ahead_writes && t_ahead_guest_writes.Overlaps(load.address, bytes)) ||
 		    (t_execute_scheduler != nullptr && t_execute_scheduler->HasPendingGuestOperations(load.address, bytes))) {
 			ReadOrderedShaderState(nullptr, load.address, values, bytes);
+			continue;
+		}
+		if (page.owned && page.backing != nullptr && !gpu_dirty &&
+		    ((load.address ^ (load.address + bytes - 1)) >> 12u) == 0) {
+			std::memcpy(values, page.backing + (load.address & 0xfffu), bytes);
 			continue;
 		}
 		const bool around =
@@ -1185,9 +1192,13 @@ bool GuestReadLog::StillValid() const {
 		m_stale = StaleRead::Failed;
 		return false;
 	}
-	std::array<uint8_t, StrictCheckBytes> buffer {};
-	auto&      checked = m_checked;
-	const auto gen     = NextCheckedGen();
+	std::array<uint8_t, StrictCheckBytes> buffer;
+	auto&      checked          = m_checked;
+	const auto gen              = NextCheckedGen();
+	const bool has_ahead_writes = !t_ahead_guest_writes.writes.empty();
+	uint64_t   last_page        = UINT64_MAX;
+	bool       last_owned       = false;
+	const uint8_t* last_backing = nullptr;
 	const auto refreshable = [&](const Entry& entry) {
 		if (entry.words_begin == entry.words_end || !OnlyRefreshableBitsChanged(entry)) {
 			return false;
@@ -1204,7 +1215,7 @@ bool GuestReadLog::StillValid() const {
 			}
 			continue;
 		}
-		if (t_ahead_guest_writes.Overlaps(entry.address, entry.size)) {
+		if (has_ahead_writes && t_ahead_guest_writes.Overlaps(entry.address, entry.size)) {
 			bool equal = true;
 			for (uint32_t done = 0; equal && done < entry.size; done += buffer.size()) {
 				const auto size = std::min<uint64_t>(entry.size - done, buffer.size());
@@ -1219,22 +1230,40 @@ bool GuestReadLog::StillValid() const {
 		}
 		if (!entry.strict) {
 			const auto  first_page   = entry.address >> 12u;
-			const auto  last_page    = (entry.address + entry.size - 1) >> 12u;
+			const auto  last_entry_p = (entry.address + entry.size - 1) >> 12u;
 			bool        gpu_owned    = false;
 			const auto* page_backing = static_cast<const uint8_t*>(nullptr);
-			if (first_page == last_page) {
-				auto& page = checked[CheckedPageSlot(first_page)];
-				if (page.gen != gen || page.page != first_page) {
-					const auto queried = Libs::LibKernel::Memory::QueryAroundBackingPage(entry.address);
-					page.page          = first_page;
-					page.gen           = gen;
-					page.owned         = queried.gpu_owned;
-					page.backing       = queried.backing;
+			if (first_page == last_entry_p) {
+				if (first_page == last_page) {
+					gpu_owned    = last_owned;
+					page_backing = last_backing;
+				} else {
+					auto& page = checked[CheckedPageSlot(first_page)];
+					if (page.gen != gen || page.page != first_page) {
+						const auto queried = Libs::LibKernel::Memory::QueryAroundBackingPage(entry.address);
+						page.page          = first_page;
+						page.gen           = gen;
+						page.owned         = queried.gpu_owned;
+						page.backing       = queried.backing;
+					}
+					last_page    = first_page;
+					last_owned   = page.owned;
+					last_backing = page.backing;
+					gpu_owned    = page.owned;
+					page_backing = page.backing;
 				}
-				gpu_owned    = page.owned;
-				page_backing = page.backing;
 			} else {
 				gpu_owned = Libs::LibKernel::Memory::MayFaultOnGpuRead(entry.address, entry.size);
+			}
+			if (gpu_owned && page_backing != nullptr &&
+			    !Libs::LibKernel::Memory::HasGpuWrittenBytes(entry.address, entry.size)) {
+				if (!SameGuestBytes(page_backing + (entry.address & 0xfffu), recorded, entry.size)) {
+					if (!refreshable(entry)) {
+						m_stale = entry.around ? StaleRead::AroundGpuWrite : StaleRead::GpuWrite;
+						return false;
+					}
+				}
+				continue;
 			}
 			bool around = gpu_owned;
 			for (uint32_t done = 0; around && done < entry.size; done += sizeof(buffer)) {

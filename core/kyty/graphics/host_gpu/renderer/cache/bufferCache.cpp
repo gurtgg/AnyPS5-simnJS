@@ -399,6 +399,7 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 			}
 			if (reserve_inflight != nullptr && !copies.empty()) {
 				m_inflight_readbacks.push_back(*reserve_inflight);
+				SyncInFlightReadbackCount();
 			}
 		}
 		for (const auto& [address, bytes]: ranges) {
@@ -662,6 +663,7 @@ void BufferCache::DiscardGpuWrites(uint64_t vaddr, uint64_t size) {
 		m_scheduler.WaitPriorityOperations(inflight);
 		std::lock_guard readback_lock(m_readback_state_mutex);
 		std::erase_if(m_inflight_readbacks, [inflight](const InFlightReadback& readback) { return readback.tick <= inflight; });
+		SyncInFlightReadbackCount();
 	}
 	for (const auto& [begin, stop]: {std::pair {first, vaddr}, std::pair {end, last}}) {
 		bool intersects = false;
@@ -824,7 +826,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 			if (trace) trace->path = "gpu_feedback";
 			return;
 		}
-		const auto read        = guest_fault ? ReadAheadRange(vaddr, size) : ReadAheadSpan {vaddr, size};
+		const auto read = guest_fault ? ReadAheadRange(vaddr, size) : ReadAheadSpan {vaddr, size};
 		const auto pages_begin = Common::AlignDown(read.begin, TRACKER_PAGE_SIZE);
 		const auto pages_end   = Common::AlignUp(read.begin + read.size, TRACKER_PAGE_SIZE);
 		const auto read_inflight = [&] {
@@ -839,6 +841,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 			std::erase_if(m_inflight_readbacks, [inflight](const InFlightReadback& readback) {
 				return readback.tick <= inflight;
 			});
+			SyncInFlightReadbackCount();
 		}
 		const bool downloaded = DownloadMemory<false>(read.begin, read.size, trace);
 		{
@@ -1880,6 +1883,7 @@ void BufferCache::ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_
                                   uint64_t pages_end, uint64_t tick, bool is_write) {
 	std::erase_if(m_inflight_readbacks,
 	              [tick](const InFlightReadback& readback) { return readback.tick <= tick; });
+	SyncInFlightReadbackCount();
 	if (InFlightReadbackTick(pages_begin, pages_end) == 0 &&
 	    !m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
 		if (is_write) {
@@ -1935,6 +1939,7 @@ void BufferCache::CompleteReadbackQueueRelease(uint64_t vaddr, uint64_t size, ui
 		                              });
 		if (own != m_inflight_readbacks.end()) {
 			m_inflight_readbacks.erase(own);
+			SyncInFlightReadbackCount();
 		}
 		ReleaseReadback(vaddr, size, pages_begin, pages_end, 0, is_write);
 		if (!followers.empty()) {
@@ -1949,6 +1954,7 @@ void BufferCache::CompleteReadbackQueueRelease(uint64_t vaddr, uint64_t size, ui
 				       readback.end - readback.begin == TRACKER_PAGE_SIZE &&
 				       std::binary_search(pages.begin(), pages.end(), readback.begin);
 			});
+			SyncInFlightReadbackCount();
 			CompleteFollowerPages(followers);
 		}
 	}
@@ -2302,6 +2308,7 @@ bool BufferCache::SettleInFlightReadbacks(uint64_t vaddr, uint64_t size) {
 	std::erase_if(m_inflight_readbacks, [tick](const InFlightReadback& readback) {
 		return !readback.publication && readback.tick <= tick;
 	});
+	SyncInFlightReadbackCount();
 	return true;
 }
 
@@ -2872,24 +2879,41 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 			}
 		}
 	}
-	RequestRange(vaddr, size);
 	if (!is_written) {
+		RequestRange(vaddr, size);
 		(void)SynchronizeRange(vaddr, size, false, is_texel_buffer);
 		return {m_storage.get(), m_storage->Offset(vaddr)};
 	}
 	m_gpu_write_epochs.NoteWrite(vaddr, size);
-	const auto        pending_labels = m_pending_gpu_label_count.load(std::memory_order_acquire);
-	const auto        remove_epoch   = m_gpu_modified_remove_epoch.load(std::memory_order_acquire);
+	const auto pending_labels = m_pending_gpu_label_count.load(std::memory_order_acquire);
+	const auto remove_epoch   = m_gpu_modified_remove_epoch.load(std::memory_order_acquire);
+	const auto cpu_epoch      = RegionManager::CpuDirtyEpoch();
+	const auto gpu_epoch      = RegionManager::GpuCleanEpoch();
+	const auto registration   = RegistrationEpoch();
+	const auto cur_frame      = m_scheduler.CurrentTick();
+	auto&      memo           = (*m_written_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % WrittenMemoSlots];
+	const bool fast_covers    = memo.CoversFast(vaddr, size, registration, cpu_epoch, gpu_epoch);
+	if (fast_covers && memo.frame == cur_frame && !m_guest_mirror->HasSpoiled() && m_guest_mirror->Starved() == 0) {
+		if (pending_labels == 0 && memo.gpu_modified_remove_epoch == remove_epoch) {
+			if (MirrorCheck()) CheckMirrorRange(vaddr, size);
+			ForgetColorMetadataChecks(vaddr, size);
+			NoteWrite(vaddr, size, writer);
+			return {m_storage.get(), m_storage->Offset(vaddr)};
+		}
+	}
+	RequestRange(vaddr, size);
+	const uint64_t    region_epoch = fast_covers ? memo.region_epoch : CpuModificationEpoch(vaddr, size);
 	const WrittenMemo now {.vaddr                     = vaddr,
 	                       .size                      = size,
-	                       .cpu_epoch                 = RegionManager::CpuDirtyEpoch(),
-	                       .gpu_epoch                 = RegionManager::GpuCleanEpoch(),
-	                       .region_epoch              = CpuModificationEpoch(vaddr, size),
-	                       .registration              = RegistrationEpoch(),
-	                       .gpu_modified_remove_epoch = remove_epoch};
-	auto&      memo        = (*m_written_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % WrittenMemoSlots];
-	const bool memo_covers = memo.Covers(now);
+	                       .cpu_epoch                 = cpu_epoch,
+	                       .gpu_epoch                 = gpu_epoch,
+	                       .region_epoch              = region_epoch,
+	                       .registration              = registration,
+	                       .gpu_modified_remove_epoch = remove_epoch,
+	                       .frame                     = cur_frame};
+	const bool memo_covers = fast_covers || memo.Covers(now);
 	if (pending_labels == 0 && memo_covers && memo.gpu_modified_remove_epoch == remove_epoch) {
+		memo.frame = cur_frame;
 		if (MirrorCheck()) CheckMirrorRange(vaddr, size);
 	} else {
 		bool     need_sync           = false;
@@ -2915,6 +2939,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 		} else {
 			if (MirrorCheck()) CheckMirrorRange(vaddr, size);
 			memo.gpu_modified_remove_epoch = locked_remove_epoch;
+			memo.frame                     = cur_frame;
 		}
 	}
 	ForgetColorMetadataChecks(vaddr, size);
@@ -4102,9 +4127,15 @@ bool BufferCache::IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t
 
 void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
 	for (auto& checked: m_checked_color_metadata) {
-		checked.Subtract(vaddr, size);
+		if (!checked.Empty()) {
+			checked.Subtract(vaddr, size);
+		}
 	}
 	m_texture_cache.NoteMetadataWrite(vaddr, size);
+}
+
+bool BufferCache::HasPendingLabelsOrReplayedWrites() const noexcept {
+	return !m_wait_labels.empty() || (m_resources != nullptr && m_resources->HasReplayedWrites());
 }
 
 bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
@@ -4315,6 +4346,10 @@ bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 }
 
 bool BufferCache::HasTrackedGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
+	if (size != 0 && m_inflight_readback_count.load(std::memory_order_acquire) == 0 &&
+	    NoGpuBytesNow(vaddr, size)) {
+		return false;
+	}
 	constexpr uint64_t PageSize = 4096;
 	const auto         page     = vaddr / PageSize;
 	std::lock_guard readback_lock(m_readback_state_mutex);
@@ -4325,7 +4360,7 @@ bool BufferCache::HasTrackedGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 	if (size == 0 || (vaddr + size - 1) / PageSize != page) {
 		return m_gpu_modified_ranges.Intersects(vaddr, size);
 	}
-	auto& mask = m_dirty_masks[page % m_dirty_masks.size()];
+	auto& mask = (*m_dirty_masks)[page % m_dirty_masks->size()];
 	if (mask.page != page) {
 		mask.page = page;
 		mask.bits.fill(0);
@@ -4930,8 +4965,8 @@ void BufferCache::NoteGpuModifiedChange(uint64_t vaddr, uint64_t size, bool dirt
 			mask.bits[word] = dirty ? mask.bits[word] | bits : mask.bits[word] & ~bits;
 		}
 	};
-	if (last - first >= m_dirty_masks.size()) {
-		for (auto& mask: m_dirty_masks) {
+	if (last - first >= m_dirty_masks->size()) {
+		for (auto& mask: *m_dirty_masks) {
 			if (mask.page >= first && mask.page <= last) {
 				apply(mask);
 			}
@@ -4939,7 +4974,7 @@ void BufferCache::NoteGpuModifiedChange(uint64_t vaddr, uint64_t size, bool dirt
 		return;
 	}
 	for (auto page = first; page <= last; page++) {
-		auto& mask = m_dirty_masks[page % m_dirty_masks.size()];
+		auto& mask = (*m_dirty_masks)[page % m_dirty_masks->size()];
 		if (mask.page == page) {
 			apply(mask);
 		}

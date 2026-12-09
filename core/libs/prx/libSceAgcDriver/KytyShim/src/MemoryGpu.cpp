@@ -313,7 +313,25 @@ AroundBackingPage QueryAroundBackingPage(uint64_t vaddr) {
 	if (!Graphics::GuestGpu::IsGpuThread() || GetGpuResources().GetTextureCache().IsRegionGpuModified(page, PageSize)) {
 		return {.gpu_owned = true, .backing = nullptr};
 	}
-	return {.gpu_owned = true, .backing = static_cast<const uint8_t*>(FindBackingPointer(page, PageSize))};
+	struct BackingCacheEntry {
+		uint64_t       page  = UINT64_MAX;
+		const uint8_t* ptr   = nullptr;
+		uint64_t       epoch = 0;
+	};
+	constexpr size_t BackingCacheSlots = 1024;
+	thread_local std::unique_ptr<std::array<BackingCacheEntry, BackingCacheSlots>> backing_cache;
+	if (!backing_cache) {
+		backing_cache = std::make_unique<std::array<BackingCacheEntry, BackingCacheSlots>>();
+	}
+	const auto epoch = BackingEpoch();
+	const auto key   = page >> 12u;
+	auto&      slot  = (*backing_cache)[(key ^ (key >> 10u)) & (BackingCacheSlots - 1u)];
+	if (slot.epoch == epoch && slot.page == key) {
+		return {.gpu_owned = true, .backing = slot.ptr};
+	}
+	const auto* ptr = static_cast<const uint8_t*>(FindBackingPointer(page, PageSize));
+	slot            = {.page = key, .ptr = ptr, .epoch = epoch};
+	return {.gpu_owned = true, .backing = ptr};
 }
 
 bool TryReadAroundGpuWritesOnPage(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing) {

@@ -348,6 +348,7 @@ public:
 	void CommitWriteTicks();
 	void NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick);
 	void MaterializeWaitLabels(uint64_t address, uint64_t bytes);
+	[[nodiscard]] bool HasPendingLabelsOrReplayedWrites() const noexcept;
 	void CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask, uint32_t function,
 	                      Buffer& result);
 	[[nodiscard]] bool TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t size);
@@ -539,7 +540,8 @@ private:
 		uint64_t                 page = UINT64_MAX;
 		std::array<uint64_t, 64> bits {};
 	};
-	std::array<DirtyPageMask, 128> m_dirty_masks {};
+	std::unique_ptr<std::array<DirtyPageMask, 1024>> m_dirty_masks =
+	    std::make_unique<std::array<DirtyPageMask, 1024>>();
 	void NoteGpuModifiedChange(uint64_t vaddr, uint64_t size, bool dirty);
 	struct GpuLineSlot {
 		std::atomic<uint64_t> page {0};
@@ -629,6 +631,11 @@ private:
 		ReadbackPublication::Ticket publication;
 	};
 	std::vector<InFlightReadback>                     m_inflight_readbacks;
+	std::atomic<uint32_t>                             m_inflight_readback_count {0};
+	void SyncInFlightReadbackCount() noexcept {
+		m_inflight_readback_count.store(static_cast<uint32_t>(m_inflight_readbacks.size()),
+		                                std::memory_order_release);
+	}
 	struct PendingGpuLabel {
 		uint64_t address = 0;
 		uint64_t size    = 0;
@@ -810,6 +817,10 @@ private:
 		uint64_t region_epoch              = 0;
 		uint64_t registration              = 0;
 		uint64_t gpu_modified_remove_epoch = 0;
+		uint64_t frame                     = UINT64_MAX;
+		[[nodiscard]] bool CoversFast(uint64_t v, uint64_t s, uint64_t reg, uint64_t cpu, uint64_t gpu) const noexcept {
+			return size != 0 && vaddr == v && size == s && registration == reg && cpu_epoch == cpu && gpu_epoch == gpu;
+		}
 		[[nodiscard]] bool Covers(const WrittenMemo& now) const noexcept {
 			return size != 0 && vaddr == now.vaddr && size == now.size && registration == now.registration &&
 			       ((cpu_epoch == now.cpu_epoch && gpu_epoch == now.gpu_epoch) ||
