@@ -142,7 +142,7 @@ bool TryReplayOnBacking(FaultContext& context, std::uint64_t address) {
                !g_replay_storm.ShouldRetire(address, SteadyNowNs, Memory::CanRetireReplayedGpuRead);
     };
     const auto backing    = [](std::uint64_t ea, std::uint64_t size) { return Memory::FindBackingPointer(ea, size); };
-    if (!FaultReplay::Start(context, address, replayable, backing)) return false;
+    if (!FaultReplay::Start(context, address, replayable, backing, false, true)) return false;
     Memory::NoteReplayedGpuRead();
     return true;
 }
@@ -185,14 +185,14 @@ void FinishReplayAfterReadback(FaultContext& context, std::uint64_t address) {
             return ea == begin && bytes == end - begin && !Memory::TextureGpuModified(ea, bytes);
         };
         const auto snapshot = [copied](std::uint64_t, std::uint64_t) { return copied; };
-        Memory::FinishReplayAfterReadback(FaultReplay::Start(context, address, valid, snapshot, true));
+        Memory::FinishReplayAfterReadback(FaultReplay::Start(context, address, valid, snapshot, true, true));
         return;
     }
     const auto replayable = [begin, end](std::uint64_t ea, std::uint64_t size) {
         return ea + size <= end && (ea >= begin || Memory::ReplayableGpuRead(ea, begin - ea)) && !Memory::TextureGpuModified(ea, size);
     };
     const auto backing = [](std::uint64_t ea, std::uint64_t size) { return Memory::FindBackingPointer(ea, size); };
-    Memory::FinishReplayAfterReadback(FaultReplay::Start(context, address, replayable, backing));
+    Memory::FinishReplayAfterReadback(FaultReplay::Start(context, address, replayable, backing, false, true));
 }
 
 #ifndef _WIN32

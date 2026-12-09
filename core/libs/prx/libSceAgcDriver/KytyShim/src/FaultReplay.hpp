@@ -290,7 +290,9 @@ inline bool ClassifyVex(std::uint32_t map, std::uint8_t op, std::uint32_t reg, R
     return false;
 }
 
-inline bool DecodeMemory(const std::uint8_t* code, std::size_t i, std::uint32_t mod, std::uint32_t rm, bool rex_x, bool rex_b, Operand& out) {
+inline bool DecodeMemoryWithLength(const std::uint8_t* code, std::size_t i, std::uint32_t mod, std::uint32_t rm, bool rex_x, bool rex_b,
+                                   Operand& out, bool allow_rip_relative, bool* rip_relative, std::size_t* end_offset) {
+    if (rip_relative != nullptr) *rip_relative = false;
     if (rm == 4) {
         const auto sib   = code[i++];
         const int  index = static_cast<int>(((sib >> 3u) & 7u) | (rex_x ? 8u : 0u));
@@ -300,22 +302,38 @@ inline bool DecodeMemory(const std::uint8_t* code, std::size_t i, std::uint32_t 
             std::int32_t disp = 0;
             std::memcpy(&disp, code + i, sizeof(disp));
             out.disp = disp;
-            return true;
+            i += 4;
+            if (end_offset != nullptr) *end_offset = i;
+            return i <= 15;
         }
         out.base = static_cast<int>((sib & 7u) | (rex_b ? 8u : 0u));
     } else if (rm == 5 && mod == 0) {
-        return false;
+        if (!allow_rip_relative) return false;
+        std::int32_t disp = 0;
+        std::memcpy(&disp, code + i, sizeof(disp));
+        out.disp = disp;
+        i += 4;
+        if (rip_relative != nullptr) *rip_relative = true;
+        if (end_offset != nullptr) *end_offset = i;
+        return i <= 15;
     } else {
         out.base = static_cast<int>(rm | (rex_b ? 8u : 0u));
     }
     if (mod == 1) {
         out.disp = static_cast<std::int8_t>(code[i]);
+        i += 1;
     } else if (mod == 2) {
         std::int32_t disp = 0;
         std::memcpy(&disp, code + i, sizeof(disp));
         out.disp = disp;
+        i += 4;
     }
-    return true;
+    if (end_offset != nullptr) *end_offset = i;
+    return i <= 15;
+}
+
+inline bool DecodeMemory(const std::uint8_t* code, std::size_t i, std::uint32_t mod, std::uint32_t rm, bool rex_x, bool rex_b, Operand& out) {
+    return DecodeMemoryWithLength(code, i, mod, rm, rex_x, rex_b, out, false, nullptr, nullptr);
 }
 
 inline std::uint8_t GpWidth(bool rex_w, const Prefixes& prefixes) {
@@ -862,17 +880,410 @@ inline bool Arm(Context& context, int shifted, std::uint64_t delta, std::uint64_
     return true;
 }
 
+enum class EmulatedLoadKind : std::uint8_t {
+    None,
+    GprZero,
+    GprSign32,
+    GprSign64,
+    GprLow8,
+    GprHigh8,
+    GprLow16,
+    GprSign16,
+    SseLow,
+    Sse128,
+    VexLow,
+    Vex128,
+    Vex256,
+};
+
+struct EmulatedLoad {
+    EmulatedLoadKind kind         = EmulatedLoadKind::None;
+    int              dst          = -1;
+    std::uint8_t     size         = 0;
+    std::uint8_t     align        = 1;
+    std::uint8_t     length       = 0;
+    bool             rip_relative = false;
+};
+
+inline bool DecodeEmulatableLoad(const std::uint8_t* code, Operand& out, EmulatedLoad& load) {
+    load          = {};
+    std::size_t i = 0;
+    Prefixes    prefixes;
+    for (; i < 14; i++) {
+        const auto b = code[i];
+        if (b == 0x66) {
+            prefixes.operand16 = true;
+            continue;
+        }
+        if (b == 0xF2) {
+            prefixes.repne = true;
+            continue;
+        }
+        if (b == 0xF3) {
+            prefixes.rep = true;
+            continue;
+        }
+        if (b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26) continue;
+        if (b == 0xF0 || b == 0x64 || b == 0x65 || b == 0x67) return false;
+        break;
+    }
+    if (i >= 14) return false;
+    bool rex   = false;
+    bool rex_w = false;
+    bool rex_r = false;
+    bool rex_x = false;
+    bool rex_b = false;
+    if ((code[i] & 0xF0u) == 0x40u) {
+        rex   = true;
+        rex_w = (code[i] & 8u) != 0;
+        rex_r = (code[i] & 4u) != 0;
+        rex_x = (code[i] & 2u) != 0;
+        rex_b = (code[i] & 1u) != 0;
+        i++;
+    }
+    if (i >= 14) return false;
+    const bool none  = !prefixes.operand16 && !prefixes.rep && !prefixes.repne;
+    const bool p66   = prefixes.operand16 && !prefixes.rep && !prefixes.repne;
+    const bool pf3   = prefixes.rep && !prefixes.repne && !prefixes.operand16;
+    const bool pf2   = prefixes.repne && !prefixes.rep && !prefixes.operand16;
+    const auto first = code[i];
+    bool       is_gpr_high8_candidate = false;
+    if (first == 0xC5 || first == 0xC4) {
+        if (rex || !none) return false;
+        std::uint32_t map  = 1;
+        std::uint32_t pp   = 0;
+        std::uint32_t vvvv = 0;
+        bool          wide = false;
+        bool          w    = false;
+        if (first == 0xC5) {
+            if (i + 3 >= 15) return false;
+            const auto payload = code[i + 1];
+            rex_r              = (payload & 0x80u) == 0;
+            vvvv               = (~payload >> 3u) & 0xFu;
+            wide               = (payload & 4u) != 0;
+            pp                 = payload & 3u;
+            i += 2;
+        } else {
+            if (i + 4 >= 15) return false;
+            const auto selector = code[i + 1];
+            const auto payload  = code[i + 2];
+            rex_r               = (selector & 0x80u) == 0;
+            rex_x               = (selector & 0x40u) == 0;
+            rex_b               = (selector & 0x20u) == 0;
+            map                 = selector & 0x1Fu;
+            w                   = (payload & 0x80u) != 0;
+            vvvv                = (~payload >> 3u) & 0xFu;
+            wide                = (payload & 4u) != 0;
+            pp                  = payload & 3u;
+            i += 3;
+        }
+        if (map != 1 || vvvv != 0) return false;
+        const auto op = code[i++];
+        if (op == 0x10) {
+            if (pp == 2 && !wide) {
+                load.kind = EmulatedLoadKind::VexLow;
+                load.size = 4;
+            } else if (pp == 3 && !wide) {
+                load.kind = EmulatedLoadKind::VexLow;
+                load.size = 8;
+            } else if (pp <= 1) {
+                load.kind = wide ? EmulatedLoadKind::Vex256 : EmulatedLoadKind::Vex128;
+                load.size = wide ? 32 : 16;
+            } else {
+                return false;
+            }
+        } else if (op == 0x28 && pp <= 1) {
+            load.kind  = wide ? EmulatedLoadKind::Vex256 : EmulatedLoadKind::Vex128;
+            load.size  = wide ? 32 : 16;
+            load.align = load.size;
+        } else if (op == 0x6F && (pp == 1 || pp == 2)) {
+            load.kind  = wide ? EmulatedLoadKind::Vex256 : EmulatedLoadKind::Vex128;
+            load.size  = wide ? 32 : 16;
+            load.align = pp == 1 ? load.size : 1;
+        } else if (op == 0x6E && pp == 1 && !wide) {
+            load.kind = EmulatedLoadKind::VexLow;
+            load.size = w ? 8 : 4;
+        } else if (op == 0x7E && pp == 2 && !wide) {
+            load.kind = EmulatedLoadKind::VexLow;
+            load.size = 8;
+        } else {
+            return false;
+        }
+    } else if (first == 0x0F) {
+        if (i + 2 >= 15) return false;
+        const auto op = code[i + 1];
+        i += 2;
+        if (op == 0xB6 || op == 0xB7) {
+            if (prefixes.rep || prefixes.repne) return false;
+            load.size = op == 0xB6 ? 1 : 2;
+            load.kind = (prefixes.operand16 && !rex_w) ? EmulatedLoadKind::GprLow16 : EmulatedLoadKind::GprZero;
+        } else if (op == 0xBE || op == 0xBF) {
+            if (prefixes.rep || prefixes.repne) return false;
+            load.size = op == 0xBE ? 1 : 2;
+            load.kind = rex_w ? EmulatedLoadKind::GprSign64
+                              : (prefixes.operand16 ? EmulatedLoadKind::GprSign16 : EmulatedLoadKind::GprSign32);
+        } else if (op == 0x10) {
+            if (pf3) {
+                load.kind = EmulatedLoadKind::SseLow;
+                load.size = 4;
+            } else if (pf2) {
+                load.kind = EmulatedLoadKind::SseLow;
+                load.size = 8;
+            } else if (none || p66) {
+                load.kind = EmulatedLoadKind::Sse128;
+                load.size = 16;
+            } else {
+                return false;
+            }
+        } else if (op == 0x28 && (none || p66)) {
+            load.kind  = EmulatedLoadKind::Sse128;
+            load.size  = 16;
+            load.align = 16;
+        } else if (op == 0x6F && (p66 || pf3)) {
+            load.kind  = EmulatedLoadKind::Sse128;
+            load.size  = 16;
+            load.align = p66 ? 16 : 1;
+        } else if (op == 0x6E && p66) {
+            load.kind = EmulatedLoadKind::SseLow;
+            load.size = rex_w ? 8 : 4;
+        } else if (op == 0x7E && pf3) {
+            load.kind = EmulatedLoadKind::SseLow;
+            load.size = 8;
+        } else {
+            return false;
+        }
+    } else {
+        if (prefixes.rep || prefixes.repne) return false;
+        i += 1;
+        if (first == 0x8B) {
+            load.size = rex_w ? 8 : (prefixes.operand16 ? 2 : 4);
+            load.kind = (!rex_w && prefixes.operand16) ? EmulatedLoadKind::GprLow16 : EmulatedLoadKind::GprZero;
+        } else if (first == 0x8A) {
+            load.size              = 1;
+            is_gpr_high8_candidate = !rex;
+            load.kind              = EmulatedLoadKind::GprLow8;
+        } else if (first == 0x63) {
+            if (rex_w) {
+                load.size = 4;
+                load.kind = EmulatedLoadKind::GprSign64;
+            } else if (prefixes.operand16) {
+                load.size = 2;
+                load.kind = EmulatedLoadKind::GprLow16;
+            } else {
+                load.size = 4;
+                load.kind = EmulatedLoadKind::GprZero;
+            }
+        } else {
+            return false;
+        }
+    }
+    if (i >= 15) return false;
+    const auto byte      = code[i++];
+    const auto mod       = byte >> 6u;
+    const auto rm        = byte & 7u;
+    const auto reg_field = (byte >> 3u) & 7u;
+    if (mod == 3) return false;
+    out       = {};
+    out.width = load.size;
+    if (is_gpr_high8_candidate && reg_field >= 4) {
+        load.kind = EmulatedLoadKind::GprHigh8;
+        load.dst  = static_cast<int>(reg_field - 4);
+    } else {
+        load.dst = static_cast<int>(reg_field | (rex_r ? 8u : 0u));
+    }
+    std::size_t end_offset = 0;
+    if (!DecodeMemoryWithLength(code, i, mod, rm, rex_x, rex_b, out, true, &load.rip_relative, &end_offset)) {
+        return false;
+    }
+    load.length = static_cast<std::uint8_t>(end_offset);
+    return load.length > 0 && load.length <= 15;
+}
+
+inline bool ApplyEmulatedLoad(Context& context, const EmulatedLoad& load, std::uint64_t ea, const void* target) {
+    if (load.kind == EmulatedLoadKind::None || target == nullptr || load.dst < 0 || load.dst >= 16) return false;
+    if (load.align > 1 && (ea & (static_cast<std::uint64_t>(load.align) - 1u)) != 0) return false;
+    switch (load.kind) {
+        case EmulatedLoadKind::GprZero: {
+            std::uint64_t v = 0;
+            std::memcpy(&v, target, load.size);
+            *Register(context, load.dst) = v;
+            break;
+        }
+        case EmulatedLoadKind::GprSign32: {
+            std::int32_t s = 0;
+            if (load.size == 1) {
+                std::int8_t b = 0;
+                std::memcpy(&b, target, 1);
+                s = b;
+            } else {
+                std::int16_t w = 0;
+                std::memcpy(&w, target, 2);
+                s = w;
+            }
+            *Register(context, load.dst) = static_cast<std::uint64_t>(static_cast<std::uint32_t>(s));
+            break;
+        }
+        case EmulatedLoadKind::GprSign64: {
+            std::int64_t s = 0;
+            if (load.size == 1) {
+                std::int8_t b = 0;
+                std::memcpy(&b, target, 1);
+                s = b;
+            } else if (load.size == 2) {
+                std::int16_t w = 0;
+                std::memcpy(&w, target, 2);
+                s = w;
+            } else {
+                std::int32_t d = 0;
+                std::memcpy(&d, target, 4);
+                s = d;
+            }
+            *Register(context, load.dst) = static_cast<std::uint64_t>(s);
+            break;
+        }
+        case EmulatedLoadKind::GprLow8: {
+            std::uint8_t v = 0;
+            std::memcpy(&v, target, 1);
+            auto* reg = Register(context, load.dst);
+            *reg      = (*reg & ~0xFFull) | static_cast<std::uint64_t>(v);
+            break;
+        }
+        case EmulatedLoadKind::GprHigh8: {
+            std::uint8_t v = 0;
+            std::memcpy(&v, target, 1);
+            auto* reg = Register(context, load.dst);
+            *reg      = (*reg & ~0xFF00ull) | (static_cast<std::uint64_t>(v) << 8u);
+            break;
+        }
+        case EmulatedLoadKind::GprLow16: {
+            std::uint16_t v = 0;
+            if (load.size == 1) {
+                std::uint8_t b = 0;
+                std::memcpy(&b, target, 1);
+                v = b;
+            } else {
+                std::memcpy(&v, target, 2);
+            }
+            auto* reg = Register(context, load.dst);
+            *reg      = (*reg & ~0xFFFFull) | static_cast<std::uint64_t>(v);
+            break;
+        }
+        case EmulatedLoadKind::GprSign16: {
+            std::int8_t b = 0;
+            std::memcpy(&b, target, 1);
+            const auto v = static_cast<std::uint16_t>(static_cast<std::int16_t>(b));
+            auto* reg    = Register(context, load.dst);
+            *reg         = (*reg & ~0xFFFFull) | static_cast<std::uint64_t>(v);
+            break;
+        }
+        case EmulatedLoadKind::SseLow:
+        case EmulatedLoadKind::Sse128: {
+#ifdef _WIN32
+            if ((context.ContextFlags & CONTEXT_FLOATING_POINT) != CONTEXT_FLOATING_POINT) return false;
+            auto* xmm = &context.Xmm0 + load.dst;
+            if (load.kind == EmulatedLoadKind::SseLow) {
+                std::memset(xmm, 0, 16);
+                std::memcpy(xmm, target, load.size);
+            } else {
+                std::memcpy(xmm, target, 16);
+            }
+            break;
+#else
+            if (context.uc_mcontext.fpregs == nullptr) return false;
+            auto* xmm = &context.uc_mcontext.fpregs->_xmm[load.dst];
+            if (load.kind == EmulatedLoadKind::SseLow) {
+                std::memset(xmm, 0, 16);
+                std::memcpy(xmm, target, load.size);
+            } else {
+                std::memcpy(xmm, target, 16);
+            }
+            break;
+#endif
+        }
+        case EmulatedLoadKind::VexLow:
+        case EmulatedLoadKind::Vex128:
+        case EmulatedLoadKind::Vex256: {
+#ifdef _WIN32
+            if ((context.ContextFlags & CONTEXT_FLOATING_POINT) != CONTEXT_FLOATING_POINT) return false;
+            if ((context.ContextFlags & CONTEXT_XSTATE) != CONTEXT_XSTATE) return false;
+            DWORD64 xmask = 0;
+            if (!GetXStateFeaturesMask(&context, &xmask)) return false;
+            if ((xmask & ~DWORD64 {7}) != 0) return false;
+            const bool has_avx = (xmask & XSTATE_MASK_AVX) != 0;
+            DWORD      avx_len = 0;
+            auto*      ymm_hi  = has_avx ? static_cast<std::uint8_t*>(LocateXStateFeature(&context, XSTATE_AVX, &avx_len))
+                                         : nullptr;
+            if (has_avx && (ymm_hi == nullptr || avx_len < 256u)) return false;
+            if (load.kind == EmulatedLoadKind::Vex256 && !has_avx) return false;
+            auto* xmm = &context.Xmm0 + load.dst;
+            if (load.kind == EmulatedLoadKind::VexLow) {
+                std::memset(xmm, 0, 16);
+                std::memcpy(xmm, target, load.size);
+                if (has_avx) std::memset(ymm_hi + static_cast<std::size_t>(load.dst) * 16u, 0, 16);
+            } else if (load.kind == EmulatedLoadKind::Vex128) {
+                std::memcpy(xmm, target, 16);
+                if (has_avx) std::memset(ymm_hi + static_cast<std::size_t>(load.dst) * 16u, 0, 16);
+            } else {
+                std::memcpy(xmm, target, 16);
+                std::memcpy(ymm_hi + static_cast<std::size_t>(load.dst) * 16u,
+                            static_cast<const std::uint8_t*>(target) + 16u, 16);
+            }
+            break;
+#else
+            return false;
+#endif
+        }
+        default: return false;
+    }
+    SetInstructionPointer(context, InstructionPointer(context) + load.length);
+    return true;
+}
+
 template <typename Replayable, typename Backing>
-bool Start(Context& context, std::uint64_t address, Replayable&& replayable, Backing&& backing, bool plain_load = false) {
+bool Start(Context& context, std::uint64_t address, Replayable&& replayable, Backing&& backing,
+           bool plain_load = false, bool allow_emulate = false) {
     const auto rip = InstructionPointer(context);
     const auto rsp = StackPointer(context);
     if (const int resumed = Resume(context, rip, rsp); resumed >= 0) return resumed != 0;
     const auto* code       = reinterpret_cast<const std::uint8_t*>(rip);
     const auto  plain_span = plain_load ? PlainLoadSize(code) : 0;
-    Operand     operand;
-    if ((plain_load && plain_span == 0) || !Decode(code, operand)) return false;
-    const auto  span = plain_load ? plain_span : operand.width;
-    const auto ea = EffectiveAddress(context, operand);
+    if (plain_load && plain_span == 0) return false;
+    if (allow_emulate && (Flags(context) & TrapFlag) == 0) {
+        Operand      emu_operand;
+        EmulatedLoad emu_load;
+        if (DecodeEmulatableLoad(code, emu_operand, emu_load)) {
+            const auto span = plain_load ? static_cast<std::uint64_t>(plain_span) : static_cast<std::uint64_t>(emu_load.size);
+            if (!plain_load || emu_load.size == plain_span) {
+                const auto ea = emu_load.rip_relative
+                    ? (rip + emu_load.length + static_cast<std::uint64_t>(emu_operand.disp))
+                    : EffectiveAddress(context, emu_operand);
+                if (ea <= address && address - ea < span) {
+                    if (!replayable(ea, span)) return false;
+                    const auto* target_ptr = backing(ea, span);
+                    if (target_ptr == nullptr) return false;
+                    if (ApplyEmulatedLoad(context, emu_load, ea, target_ptr)) return true;
+                    Operand fallback_operand;
+                    if (Decode(code, fallback_operand)) {
+                        const int shifted = ShiftedRegister(fallback_operand);
+                        if (shifted >= 0) {
+                            bool restores = true;
+                            if (plain_load) {
+                                const bool rex  = (code[0] & 0xf0u) == 0x40u;
+                                const auto dest = ((code[rex ? 2 : 1] >> 3u) & 7u) | (rex && (code[0] & 4u) ? 8u : 0u);
+                                restores        = static_cast<unsigned>(shifted) != dest;
+                            }
+                            return Arm(context, shifted, reinterpret_cast<std::uint64_t>(target_ptr) - ea, rip, rsp, restores, {});
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+    Operand operand;
+    if (!Decode(code, operand)) return false;
+    const auto span = plain_load ? plain_span : operand.width;
+    const auto ea   = EffectiveAddress(context, operand);
     if (ea > address || address - ea >= span) return false;
     const int shifted = ShiftedRegister(operand);
     if (shifted < 0 || !replayable(ea, span)) return false;
@@ -880,9 +1291,9 @@ bool Start(Context& context, std::uint64_t address, Replayable&& replayable, Bac
     if (target == 0) return false;
     bool restores = true;
     if (plain_load) {
-        const bool rex = (code[0] & 0xf0u) == 0x40u;
+        const bool rex  = (code[0] & 0xf0u) == 0x40u;
         const auto dest = ((code[rex ? 2 : 1] >> 3u) & 7u) | (rex && (code[0] & 4u) ? 8u : 0u);
-        restores = static_cast<unsigned>(shifted) != dest;
+        restores        = static_cast<unsigned>(shifted) != dest;
     }
     return Arm(context, shifted, target - ea, rip, rsp, restores, {});
 }
