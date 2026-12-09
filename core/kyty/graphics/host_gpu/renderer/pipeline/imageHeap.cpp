@@ -138,11 +138,12 @@ size_t CountUnique(std::vector<Slots::KeyWordArray>& keys) {
 }
 
 std::unique_ptr<Buffer> SlotBuffer(RenderContext& context, uint64_t size) {
+	auto& graphics = context.GetGraphics();
 	return std::make_unique<Buffer>(
-	    context.GetGraphics(), context.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0,
+	    graphics, context.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0,
 	    vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc |
 	        vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress,
-	    std::bit_ceil(size + 4u));
+	    std::bit_ceil(size + 4u), MemoryTelemetry::Kind::Buffer, graphics.IsLowVramDiscreteGpu());
 }
 
 IR::ImageResource ResolutionProfile(const IR::ImageResource& root, bool skip_degamma, bool depth_compare) {
@@ -1937,9 +1938,12 @@ void ImageHeap::PrepareGpu() {
 	auto&      scheduler = m_context.GetCommandScheduler();
 	const auto flags     = vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc |
 	                   vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress;
+	const bool low_vram  = graphics.IsLowVramDiscreteGpu();
 	m_buckets = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::DeviceLocal, 0, flags,
-	                                     uint64_t {m_directory.BucketCountValue()} * sizeof(Slots::Bucket));
-	m_used    = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::DeviceLocal, 0, flags, m_stamp_bytes);
+	                                     uint64_t {m_directory.BucketCountValue()} * sizeof(Slots::Bucket),
+	                                     MemoryTelemetry::Kind::Buffer, low_vram);
+	m_used    = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::DeviceLocal, 0, flags, m_stamp_bytes,
+	                                     MemoryTelemetry::Kind::Buffer, low_vram);
 	m_used->Fill(0u, m_stamp_bytes, 0u);
 	const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0, sizeof(Slots::Push)};
 	vk::PipelineLayoutCreateInfo layout_info {};

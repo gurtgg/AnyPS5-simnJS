@@ -96,7 +96,8 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 	if (size == 0) return;
 	m_chunks.resize((size + (uint64_t {1} << ChunkBits) - 1) >> ChunkBits);
 	m_root = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::DeviceLocal, 0, TableUsage,
-	                                  m_chunks.size() * sizeof(uint64_t));
+	                                  m_chunks.size() * sizeof(uint64_t), MemoryTelemetry::Kind::Buffer,
+	                                  graphics.IsLowVramDiscreteGpu());
 	m_root->Fill(0, m_root->Size(), 0);
 	const char* missing = nullptr;
 	if (!graphics.external_memory_host_enabled) {
@@ -891,7 +892,8 @@ Buffer& GuestHostView::Chunk(uint64_t index) {
 	auto& chunk = m_chunks[index];
 	if (!chunk) {
 		chunk = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, TableUsage,
-		                                 EntriesPerChunk * sizeof(uint64_t));
+		                                 EntriesPerChunk * sizeof(uint64_t), MemoryTelemetry::Kind::Buffer,
+		                                 m_graphics.IsLowVramDiscreteGpu());
 		chunk->Fill(0, chunk->Size(), 0);
 		const uint64_t address = chunk->BufferDeviceAddress();
 		const auto     source  = m_staging.Copy(&address, sizeof(address), sizeof(address));

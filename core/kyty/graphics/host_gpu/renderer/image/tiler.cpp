@@ -502,7 +502,8 @@ TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer inpu
 		}
 		buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
 		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc |
-		        vk::BufferUsageFlagBits::eTransferDst, size, MemoryTelemetry::Kind::Tiling);
+		        vk::BufferUsageFlagBits::eTransferDst, size, MemoryTelemetry::Kind::Tiling,
+		    m_graphics.IsLowVramDiscreteGpu());
 	}
 	return {buffer->Handle(), 0, size};
 }

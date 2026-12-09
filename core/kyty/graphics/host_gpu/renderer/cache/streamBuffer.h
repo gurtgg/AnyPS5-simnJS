@@ -52,7 +52,7 @@ class Buffer {
 public:
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
-	       MemoryTelemetry::Kind category = MemoryTelemetry::Kind::Buffer);
+	       MemoryTelemetry::Kind category = MemoryTelemetry::Kind::Buffer, bool prefer_host = false);
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address, uint64_t size,
 	       MirrorWindow mirror);
 	~Buffer();

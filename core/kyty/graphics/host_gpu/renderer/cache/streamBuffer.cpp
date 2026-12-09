@@ -61,7 +61,8 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 }
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, MemoryTelemetry::Kind category)
+               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, MemoryTelemetry::Kind category,
+               bool prefer_host)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
       m_size(size) {
 	KYTY_PROFILER_FUNCTION();
@@ -127,6 +128,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 			}
 		}
 		if (spill_types != 0) {
+			uint32_t pure_local_types = 0;
 			for (uint32_t type = 0; type < memory.memoryTypeCount; type++) {
 				const auto bit = uint32_t {1} << type;
 				if ((requirements.memoryTypeBits & bit) == 0 ||
@@ -137,9 +139,17 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 				const auto heap = memory.memoryTypes[type].heapIndex;
 				if (memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
 					local_types |= bit;
+					if (!(memory.memoryTypes[type].propertyFlags & vk::MemoryPropertyFlagBits::eHostVisible)) {
+						pure_local_types |= bit;
+					}
 				}
 			}
-			if (local_types != 0) {
+			if (usage == MemoryUsage::DeviceLocal && pure_local_types != 0) {
+				local_types = pure_local_types;
+			}
+			if (prefer_host) {
+				spill_first = true;
+			} else if (local_types != 0) {
 				const uint32_t fitting_local_types = fitting_local();
 				spill_first                        = fitting_local_types == 0;
 				if (!spill_first) {
