@@ -687,10 +687,6 @@ bool RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 	{
 		std::lock_guard lock(m_mapped_ranges_mutex);
 		if (!ReserveMirrorRange(vaddr, size)) return false;
-		m_mapped_ranges.Add(vaddr, size);
-		m_mapped_ranges_version++;
-		m_mapping_epoch.store(m_mapped_ranges_version, std::memory_order_release);
-		m_bda_mapped_since_sync.emplace_back(vaddr, size);
 	}
 	if (m_buffer_cache.GuestMemoryImported(vaddr, size)) {
 		const auto forget = [this, vaddr, size] { m_buffer_cache.ForgetGuestMemory(vaddr, size); };
@@ -701,6 +697,13 @@ bool RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	m_buffer_cache.ImportGuestMemory(vaddr, size);
+	{
+		std::lock_guard lock(m_mapped_ranges_mutex);
+		m_mapped_ranges.Add(vaddr, size);
+		m_mapped_ranges_version++;
+		m_mapping_epoch.store(m_mapped_ranges_version, std::memory_order_release);
+		m_bda_mapped_since_sync.emplace_back(vaddr, size);
+	}
 	if (m_texture_cache.HasPartialCandidates()) {
 		const auto map = [this, vaddr, size] { m_texture_cache.MapMemory(vaddr, size); };
 		if (m_gpu == nullptr || m_gpu->IsStopping()) {

@@ -848,7 +848,10 @@ void GuestHostView::Claim(uint64_t vaddr, uint64_t size) {
 		std::lock_guard lock(m_mutex);
 		auto            at = m_holes.upper_bound(first);
 		if (at != m_holes.begin() && std::prev(at)->second.end > first) --at;
-		for (; at != m_holes.end() && at->first < last; ++at) claimed.emplace_back(*at);
+		for (; at != m_holes.end() && at->first < last; ++at) {
+			if (at->second.host == nullptr && !at->second.deferred) continue;
+			claimed.emplace_back(*at);
+		}
 	}
 	if (claimed.empty()) return;
 	std::vector<Imported> made;

@@ -2312,6 +2312,7 @@ bool BufferCache::HasUnimportedLayout(uint64_t mapping_epoch) const noexcept {
 
 uint64_t BufferCache::RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch, bool measure_expansion) {
 	m_host_view->Refresh(m_guest_mirror->Base(), m_guest_mirror->GuestSpan());
+	m_host_view->Publish();
 	const std::array layout {mapping_epoch, RegistrationEpoch(), m_host_view->Generation()};
 	if (layout == m_unimported_layout) return 0;
 	uint64_t bytes           = 0;
