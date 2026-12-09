@@ -4932,13 +4932,28 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Format format,
                                     const vk::ImageSubresourceRange& range, std::span<const ClearLayers> runs,
                                     bool preserve_clear_content) {
-	auto&      image = m_slot_images[id];
+	auto&      image            = m_slot_images[id];
+	const bool depth_only_clear = image.info.IsDepth() && range.aspectMask == vk::ImageAspectFlagBits::eDepth;
 	const bool already_clean_gpu =
-	    preserve_clear_content && !image.info.IsDepth() && image.IsGpuModified() &&
+	    preserve_clear_content && (!image.info.IsDepth() || depth_only_clear) && image.IsGpuModified() &&
 	    !image.IsBufferModified() && !image.IsCpuDirty();
 	bool keep_clear_content = false;
 	bool all_runs_applied   = false;
 	if (already_clean_gpu) {
+		const auto encode_clear = [&](const vk::ClearValue& clear) {
+			if (!depth_only_clear) return clear.color;
+			vk::ClearColorValue encoded {};
+			uint32_t            depth_bits = 0;
+			std::memcpy(&depth_bits, &clear.depthStencil.depth, sizeof(depth_bits));
+			encoded.uint32[0] = depth_bits;
+			return encoded;
+		};
+		const auto clear_compatible = [&](const Image::AppliedColorClear& prev, const vk::ClearColorValue& color) {
+			if (depth_only_clear) {
+				return prev.format == format && prev.color.uint32[0] == color.uint32[0];
+			}
+			return ColorClearCompatible(prev.format, prev.color, format, color);
+		};
 		const auto cv = image.ContentVersion();
 		if (image.applied_clears_version != cv) {
 			image.applied_clears.clear();
@@ -4947,12 +4962,13 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 		bool             conflict         = false;
 		constexpr size_t MaxAppliedClears = 512;
 		for (const auto& run: runs) {
-			const uint32_t run_end = run.first + run.count;
+			const uint32_t run_end   = run.first + run.count;
+			const auto     run_color = encode_clear(run.clear);
 			for (const auto& prev: image.applied_clears) {
 				if (prev.level != range.baseMipLevel) continue;
 				const uint32_t prev_end = prev.first_layer + prev.layer_count;
 				if (run.first < prev_end && prev.first_layer < run_end &&
-				    !ColorClearCompatible(prev.format, prev.color, format, run.clear.color)) {
+				    !clear_compatible(prev, run_color)) {
 					conflict = true;
 					break;
 				}
@@ -4963,16 +4979,16 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 			keep_clear_content = true;
 			all_runs_applied   = true;
 			for (const auto& run: runs) {
-				const bool exists = std::ranges::any_of(
+				const auto run_color = encode_clear(run.clear);
+				const bool exists    = std::ranges::any_of(
 				    image.applied_clears, [&](const Image::AppliedColorClear& prev) {
 					    return prev.level == range.baseMipLevel && prev.first_layer == run.first &&
-					           prev.layer_count == run.count &&
-					           ColorClearCompatible(prev.format, prev.color, format, run.clear.color);
+					           prev.layer_count == run.count && clear_compatible(prev, run_color);
 				    });
 				if (!exists) {
 					all_runs_applied = false;
 					image.applied_clears.push_back(
-					    {range.baseMipLevel, run.first, run.count, format, run.clear.color});
+					    {range.baseMipLevel, run.first, run.count, format, run_color});
 				}
 			}
 		}
