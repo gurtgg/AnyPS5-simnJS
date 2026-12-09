@@ -65,7 +65,7 @@ constexpr size_t   MaxParks                 = 1024;
 constexpr uint32_t CrowdedUnreadMs          = 2'000;
 constexpr uint32_t CrowdedCheckMs           = 250;
 constexpr uint64_t MaxCrowdedParkBytes      = uint64_t {1} << 30u;
-constexpr size_t   MaxCrowdedParks          = 4096;
+constexpr size_t   MaxCrowdedParks          = 16384;
 constexpr uint32_t ReleaseFrames            = 2;
 constexpr uint32_t ProbeScansBeforeIndex    = 8;
 constexpr uint32_t ReportReadsMs            = 10'000;
@@ -2467,13 +2467,16 @@ void ImageHeap::LogRebindStats() {
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-image-heap-rebind] summary of the last {:.0f} s: rebinds={} changes={} away_pending={} pending={} "
-	    "writes={} dcc_settled={} (skips={} scans={}) dcc_watched={} (skips={} scans={}) dcc_active={} (checks={} skips={}) held={} (skips={} scans={}) "
+	    "writes={} dcc_settled={} (skips={} scans={}) dcc_watched={} (skips={} scans={}) dcc_active={} (checks={} skips={} "
+	    "sf_hot={} sf_ep={} sf_sole={} sf_alias={} sf_unreg={} sf_did={} sf_tgt={}) held={} (skips={} scans={}) "
 	    "elements={}\n",
 	    seconds, taken.rebinds, taken.changes, taken.away_pending, taken.pending, taken.writes,
 	    m_dcc_settled.size(), taken.dcc_settled_skips, taken.dcc_settled_scans, m_dcc_watched.size(),
 	    taken.dcc_watched_skips, taken.dcc_watched_scans, m_dcc_active.size(),
-	    taken.dcc_active_checks, taken.dcc_active_skips, m_held.size(), taken.held_skips, taken.held_scans,
-	    m_elements.size()));
+	    taken.dcc_active_checks, taken.dcc_active_skips, taken.dcc_stamp_fail_hot, taken.dcc_stamp_fail_epoch,
+	    taken.dcc_stamp_fail_sole, taken.dcc_stamp_fail_alias, taken.dcc_stamp_fail_unreg, taken.dcc_stamp_fail_did,
+	    taken.dcc_stamp_fail_tgt, m_held.size(),
+	    taken.held_skips, taken.held_scans, m_elements.size()));
 }
 
 bool ImageHeap::ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpochCache* epoch_cache) {
@@ -2535,20 +2538,64 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 	if (image == nullptr || image->serial != element.serial) return stamp;
 	uint64_t cpu = CpuEpochOf(entry.last);
 	if (!entry.last.sole_image) {
-		if (textures.HasHotPages() || !image->registered || image->depth_id || image->info.IsDepth() ||
-		    image->info.HasStencil() || image->info.data != entry.last.data ||
-		    image->info.metadata.range != entry.last.metadata ||
-		    entry.last.image_epoch != textures.ImageSetEpoch() ||
-		    entry.last.mapping_epoch != m_context.MappingEpoch() ||
-		    entry.last.backing_epoch != LibKernel::Memory::BackingEpoch()) {
+		if (textures.HasHotPages()) {
+			++m_rebind_stats.dcc_stamp_fail_hot;
 			return {};
 		}
-		const auto sole_backing = [](GuestRange range) {
-			return range.Empty() || LibKernel::Memory::SoleBackingStamp(range.address, range.size, nullptr) ==
-			                            LibKernel::Memory::BackingShare::Sole;
+		if (!image->registered) {
+			++m_rebind_stats.dcc_stamp_fail_unreg;
+			return {};
+		}
+		if (image->depth_id) {
+			++m_rebind_stats.dcc_stamp_fail_did;
+			return {};
+		}
+		if (image->binding.is_target || image->pending_htile_clear.load(std::memory_order_acquire)) {
+			++m_rebind_stats.dcc_stamp_fail_tgt;
+			return {};
+		}
+		if (entry.last.image_epoch != textures.ImageSetEpoch() ||
+		    entry.last.mapping_epoch != m_context.MappingEpoch() ||
+		    entry.last.backing_epoch != LibKernel::Memory::BackingEpoch()) {
+			++m_rebind_stats.dcc_stamp_fail_epoch;
+			return {};
+		}
+		std::vector<std::pair<uint64_t, uint64_t>> backing_tmp;
+		const auto add_backing = [&](GuestRange range) -> bool {
+			if (range.Empty()) return true;
+			const auto share = LibKernel::Memory::SoleBackingStamp(range.address, range.size, nullptr);
+			if (share == LibKernel::Memory::BackingShare::Sole) return true;
+			if (share != LibKernel::Memory::BackingShare::Aliased) return false;
+			const auto resolved = LibKernel::Memory::CollectBackingAliases(
+			    range.address, range.size, backing_tmp, nullptr, MaxStampBackingAliases);
+			if (resolved != LibKernel::Memory::BackingShare::Aliased || backing_tmp.empty()) return false;
+			for (const auto& [addr, len]: backing_tmp) {
+				const GuestRange alias_range {addr, len};
+				if (alias_range.Empty() || alias_range == range) continue;
+				bool seen = false;
+				for (uint8_t k = 0; k < stamp.backing_alias_count; ++k) {
+					if (stamp.backing_aliases[k] == alias_range) {
+						seen = true;
+						break;
+					}
+				}
+				if (seen) continue;
+				if (stamp.backing_alias_count >= MaxStampBackingAliases) return false;
+				stamp.backing_aliases[stamp.backing_alias_count++] = alias_range;
+			}
+			return true;
 		};
-		if (!sole_backing(entry.last.data) || !sole_backing(entry.last.metadata)) return {};
-		stamp.aliased = true;
+		if (!add_backing(entry.last.data) || !add_backing(entry.last.metadata) ||
+		    !add_backing(image->info.data) || !add_backing(image->info.metadata.range)) {
+			++m_rebind_stats.dcc_stamp_fail_sole;
+			return {};
+		}
+		stamp.aliased    = true;
+		stamp.image_data = image->info.data;
+		stamp.image_meta = image->info.metadata.range;
+		if (image->info.data != entry.last.data || image->info.metadata.range != entry.last.metadata) {
+			cpu += CpuEpochOfRanges(buffers, image->info.data, image->info.metadata.range);
+		}
 		bool unsupported = false;
 		std::array<GuestRange, MaxStampAliases> alias_data {};
 		std::array<GuestRange, MaxStampAliases> alias_meta {};
@@ -2561,8 +2608,7 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 					for (uint8_t i = 0; i < stamp.alias_count; ++i) {
 						if (stamp.aliases[i].id == id) return;
 					}
-					if (stamp.alias_count >= MaxStampAliases || owner.depth_id || owner.info.IsDepth() ||
-					    owner.info.HasStencil()) {
+					if (stamp.alias_count >= MaxStampAliases || owner.depth_id) {
 						unsupported = true;
 						return;
 					}
@@ -2574,11 +2620,26 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 			};
 			add_region(entry.last.data);
 			if (entry.last.metadata.size != 0) add_region(entry.last.metadata);
+			if (image->info.data != entry.last.data) add_region(image->info.data);
+			if (image->info.metadata.range.size != 0 && image->info.metadata.range != entry.last.metadata) {
+				add_region(image->info.metadata.range);
+			}
 		}
-		if (unsupported || stamp.alias_count == 0) return {};
+		const bool allow_zero_aliases = image->info.IsDepth() || image->info.HasStencil();
+		if (unsupported || (!allow_zero_aliases && stamp.alias_count == 0)) {
+			++m_rebind_stats.dcc_stamp_fail_alias;
+			return {};
+		}
 		for (uint8_t i = 0; i < stamp.alias_count; ++i) {
-			if (!sole_backing(alias_data[i]) || !sole_backing(alias_meta[i])) return {};
+			if (!add_backing(alias_data[i]) || !add_backing(alias_meta[i])) {
+				++m_rebind_stats.dcc_stamp_fail_sole;
+				return {};
+			}
 			cpu += CpuEpochOfRanges(buffers, alias_data[i], alias_meta[i]);
+		}
+		for (uint8_t i = 0; i < stamp.backing_alias_count; ++i) {
+			const auto& extra = stamp.backing_aliases[i];
+			cpu += buffers.CpuDirtyEpoch(extra.address, extra.size);
 		}
 		std::sort(stamp.aliases.begin(), stamp.aliases.begin() + stamp.alias_count,
 		          [](const DccStampAlias& a, const DccStampAlias& b) { return a.id < b.id; });
@@ -2611,30 +2672,12 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 	if (stamp.hot_pages != textures.HasHotPages() || stamp.hot != textures.HotPromotionCount()) return false;
 	const auto* image = textures.m_slot_images.try_get(stamp.image);
 	if (image == nullptr || image->serial != element.serial ||
-	    image->ContentVersion() != stamp.content || image->uploads != stamp.uploads) {
+	    image->ContentVersion() != stamp.content || image->uploads != stamp.uploads ||
+	    image->binding.is_target || image->pending_htile_clear.load(std::memory_order_acquire)) {
 		return false;
 	}
 	std::array<GuestRange, MaxStampAliases> alias_data {};
 	std::array<GuestRange, MaxStampAliases> alias_meta {};
-	if (stamp.aliased) {
-		if (entry.last.image_epoch != textures.ImageSetEpoch() ||
-		    entry.last.mapping_epoch != m_context.MappingEpoch() ||
-		    entry.last.backing_epoch != LibKernel::Memory::BackingEpoch()) {
-			return false;
-		}
-		for (uint8_t i = 0; i < stamp.alias_count; ++i) {
-			const auto& alias     = stamp.aliases[i];
-			const auto* alias_img = textures.m_slot_images.try_get(alias.id);
-			if (alias_img == nullptr || alias_img->serial != alias.serial ||
-			    alias_img->ContentVersion() != alias.content || alias_img->uploads != alias.uploads) {
-				return false;
-			}
-			alias_data[i] = alias_img->info.data;
-			alias_meta[i] = alias_img->info.metadata.range;
-		}
-	} else if (!RangeUnchanged(entry.last, epoch_cache)) {
-		return false;
-	}
 	const auto& last     = entry.last;
 	const auto  overlaps = [&](const std::pair<uint64_t, uint64_t>& change) {
 		const GuestRange range {change.first, change.second};
@@ -2644,15 +2687,109 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 			return true;
 		}
 		if (stamp.aliased) {
+			if ((stamp.image_data.size != 0 && ImageRangeOverlaps(stamp.image_data, range)) ||
+			    (stamp.image_meta.size != 0 && ImageRangeOverlaps(stamp.image_meta, range))) {
+				return true;
+			}
 			for (uint8_t i = 0; i < stamp.alias_count; ++i) {
 				if (ImageRangeOverlaps(alias_data[i], range) ||
 				    (alias_meta[i].size != 0 && ImageRangeOverlaps(alias_meta[i], range))) {
 					return true;
 				}
 			}
+			for (uint8_t i = 0; i < stamp.backing_alias_count; ++i) {
+				if (ImageRangeOverlaps(stamp.backing_aliases[i], range)) {
+					return true;
+				}
+			}
 		}
 		return false;
 	};
+	if (stamp.aliased) {
+		if (image->info.data != stamp.image_data || image->info.metadata.range != stamp.image_meta) {
+			return false;
+		}
+		for (uint8_t i = 0; i < stamp.alias_count; ++i) {
+			const auto& alias     = stamp.aliases[i];
+			const auto* alias_img = textures.m_slot_images.try_get(alias.id);
+			if (alias_img == nullptr || alias_img->serial != alias.serial ||
+			    alias_img->ContentVersion() != alias.content || alias_img->uploads != alias.uploads ||
+			    alias_img->binding.is_target || alias_img->pending_htile_clear.load(std::memory_order_acquire)) {
+				return false;
+			}
+			alias_data[i] = alias_img->info.data;
+			alias_meta[i] = alias_img->info.metadata.range;
+		}
+		const auto images = textures.ImageSetEpoch();
+		if (images != entry.last.image_epoch) {
+			bool known    = false;
+			bool conflict = false;
+			if (epoch_cache != nullptr) {
+				if (!epoch_cache->img_valid || epoch_cache->img_from != entry.last.image_epoch ||
+				    epoch_cache->img_to != images) {
+					m_image_set_changes.clear();
+					epoch_cache->img_known = textures.ForEachImageSetChangeSince(
+					    entry.last.image_epoch, [&](uint64_t start, uint64_t size) {
+						    m_image_set_changes.emplace_back(start, size);
+					    });
+					epoch_cache->img_from  = entry.last.image_epoch;
+					epoch_cache->img_to    = images;
+					epoch_cache->img_valid = true;
+				}
+				known    = epoch_cache->img_known;
+				conflict = std::ranges::any_of(m_image_set_changes, overlaps);
+			} else {
+				known = textures.ForEachImageSetChangeSince(entry.last.image_epoch, [&](uint64_t start, uint64_t size) {
+					conflict |= overlaps({start, size});
+				});
+			}
+			if (!known || conflict) return false;
+			entry.last.image_epoch = images;
+		}
+		const auto mappings = m_context.MappingEpoch();
+		if (mappings != entry.last.mapping_epoch) {
+			const auto range_unmapped = [&](const GuestRange& r) {
+				return r.size != 0 && m_context.UnmappedSince(entry.last.mapping_epoch, r.address, r.size);
+			};
+			if (range_unmapped(last.data) || range_unmapped(last.metadata) ||
+			    range_unmapped(stamp.image_data) || range_unmapped(stamp.image_meta)) {
+				return false;
+			}
+			for (uint8_t i = 0; i < stamp.alias_count; ++i) {
+				if (range_unmapped(alias_data[i]) || range_unmapped(alias_meta[i])) return false;
+			}
+			for (uint8_t i = 0; i < stamp.backing_alias_count; ++i) {
+				if (range_unmapped(stamp.backing_aliases[i])) return false;
+			}
+			entry.last.mapping_epoch = mappings;
+		}
+		const auto backing = LibKernel::Memory::BackingEpoch();
+		if (backing != entry.last.backing_epoch) {
+			bool known    = false;
+			bool conflict = false;
+			if (epoch_cache != nullptr) {
+				if (!epoch_cache->bak_valid || epoch_cache->bak_from != entry.last.backing_epoch ||
+				    epoch_cache->bak_to != backing) {
+					m_cached_backing_changes.clear();
+					epoch_cache->bak_known =
+					    LibKernel::Memory::BackingChangesSince(entry.last.backing_epoch, m_cached_backing_changes);
+					epoch_cache->bak_from  = entry.last.backing_epoch;
+					epoch_cache->bak_to    = backing;
+					epoch_cache->bak_valid = true;
+				}
+				known    = epoch_cache->bak_known;
+				conflict = std::ranges::any_of(m_cached_backing_changes, overlaps);
+			} else {
+				m_backing_changes.clear();
+				known = LibKernel::Memory::BackingChangesSince(entry.last.backing_epoch, m_backing_changes);
+				if (known) conflict = std::ranges::any_of(m_backing_changes, overlaps);
+			}
+			if (!known || conflict) return false;
+			entry.last.backing_epoch = backing;
+		}
+	} else if (!RangeUnchanged(entry.last, epoch_cache)) {
+		return false;
+	}
 	const auto unchanged = [&](EpochChanges& changes, uint64_t& since, uint64_t now, const auto& collect) {
 		if (since == now) return true;
 		if (!changes.valid || changes.from != since || changes.to != now) {
@@ -2685,10 +2822,20 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 			return false;
 		}
 		if (stamp.aliased) {
+			if ((stamp.image_data.size != 0 && !buffers.GpuUnwrittenSince(stamp.gpu, stamp.image_data.address, stamp.image_data.size)) ||
+			    (stamp.image_meta.size != 0 && !buffers.GpuUnwrittenSince(stamp.gpu, stamp.image_meta.address, stamp.image_meta.size))) {
+				return false;
+			}
 			for (uint8_t i = 0; i < stamp.alias_count; ++i) {
 				if (!buffers.GpuUnwrittenSince(stamp.gpu, alias_data[i].address, alias_data[i].size) ||
 				    (alias_meta[i].size != 0 &&
 				     !buffers.GpuUnwrittenSince(stamp.gpu, alias_meta[i].address, alias_meta[i].size))) {
+					return false;
+				}
+			}
+			for (uint8_t i = 0; i < stamp.backing_alias_count; ++i) {
+				const auto& extra = stamp.backing_aliases[i];
+				if (!buffers.GpuUnwrittenSince(stamp.gpu, extra.address, extra.size)) {
 					return false;
 				}
 			}
@@ -2697,8 +2844,15 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 	}
 	uint64_t cpu = CpuEpochOf(last);
 	if (stamp.aliased) {
+		if (stamp.image_data != last.data || stamp.image_meta != last.metadata) {
+			cpu += CpuEpochOfRanges(buffers, stamp.image_data, stamp.image_meta);
+		}
 		for (uint8_t i = 0; i < stamp.alias_count; ++i) {
 			cpu += CpuEpochOfRanges(buffers, alias_data[i], alias_meta[i]);
+		}
+		for (uint8_t i = 0; i < stamp.backing_alias_count; ++i) {
+			const auto& extra = stamp.backing_aliases[i];
+			cpu += buffers.CpuDirtyEpoch(extra.address, extra.size);
 		}
 	}
 	if (cpu != stamp.cpu) return false;
@@ -3125,19 +3279,25 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		if (resolved) {
 			auto post   = StampDcc(entry);
 			entry.stamp = {};
-			if (stamp.valid && post.valid && post.frame == m_frame && post.image == stamp.image &&
-			    post.hot_pages == stamp.hot_pages && post.hot == stamp.hot && post.cpu == pre_cpu &&
-			    entry.last.data == pre_data && entry.last.metadata == pre_metadata &&
-			    textures.ImageSetEpoch() == pre_image_epoch &&
-			    post.aliased == stamp.aliased && post.alias_count == stamp.alias_count &&
-			    std::ranges::equal(std::span(post.aliases.data(), post.alias_count),
-			                       std::span(stamp.aliases.data(), stamp.alias_count),
-			                       [](const DccStampAlias& a, const DccStampAlias& b) {
-				                       return a.id == b.id && a.serial == b.serial;
-			                       })) {
-				post.clears = pre_clear_epoch;
-				post.metas  = pre_meta_epoch;
-				post.gpu    = pre_gpu_epoch;
+			if (post.valid && post.frame == m_frame) {
+				if (stamp.valid && post.image == stamp.image &&
+				    post.hot_pages == stamp.hot_pages && post.hot == stamp.hot && post.cpu == pre_cpu &&
+				    entry.last.data == pre_data && entry.last.metadata == pre_metadata &&
+				    textures.ImageSetEpoch() == pre_image_epoch &&
+				    LibKernel::Memory::BackingEpoch() == pre_backing_epoch &&
+				    post.aliased == stamp.aliased && post.alias_count == stamp.alias_count &&
+				    post.backing_alias_count == stamp.backing_alias_count &&
+				    std::ranges::equal(std::span(post.aliases.data(), post.alias_count),
+				                       std::span(stamp.aliases.data(), stamp.alias_count),
+				                       [](const DccStampAlias& a, const DccStampAlias& b) {
+					                       return a.id == b.id && a.serial == b.serial;
+				                       }) &&
+				    std::ranges::equal(std::span(post.backing_aliases.data(), post.backing_alias_count),
+				                       std::span(stamp.backing_aliases.data(), stamp.backing_alias_count))) {
+					post.clears = pre_clear_epoch;
+					post.metas  = pre_meta_epoch;
+					post.gpu    = pre_gpu_epoch;
+				}
 				entry.stamp = post;
 			}
 			if (!m_verify_discovery) {

@@ -190,7 +190,8 @@ private:
 		ImageId    sole_image;
 	};
 
-	static constexpr size_t MaxStampAliases = 8;
+	static constexpr size_t MaxStampAliases        = 32;
+	static constexpr size_t MaxStampBackingAliases = 32;
 
 	struct DccStampAlias {
 		ImageId  id;
@@ -210,11 +211,15 @@ private:
 		uint64_t                                   cpu       = 0;
 		uint64_t                                   gc        = 0;
 		uint32_t                                   frame     = 0;
-		std::array<DccStampAlias, MaxStampAliases> aliases {};
-		uint8_t                                    alias_count = 0;
-		bool                                       aliased     = false;
-		bool                                       hot_pages   = false;
-		bool                                       valid       = false;
+		GuestRange                                 image_data {};
+		GuestRange                                 image_meta {};
+		std::array<DccStampAlias, MaxStampAliases>     aliases {};
+		std::array<GuestRange, MaxStampBackingAliases> backing_aliases {};
+		uint8_t                                        alias_count         = 0;
+		uint8_t                                        backing_alias_count = 0;
+		bool                                           aliased             = false;
+		bool                                           hot_pages           = false;
+		bool                                           valid               = false;
 	};
 
 	struct DccEntry {
@@ -408,8 +413,15 @@ private:
 		uint64_t dcc_settled_scans = 0;
 		uint64_t dcc_watched_skips = 0;
 		uint64_t dcc_watched_scans = 0;
-		uint64_t dcc_active_checks = 0;
-		uint64_t dcc_active_skips  = 0;
+		uint64_t dcc_active_checks     = 0;
+		uint64_t dcc_active_skips      = 0;
+		uint64_t dcc_stamp_fail_hot    = 0;
+		uint64_t dcc_stamp_fail_epoch  = 0;
+		uint64_t dcc_stamp_fail_sole   = 0;
+		uint64_t dcc_stamp_fail_alias  = 0;
+		uint64_t dcc_stamp_fail_unreg  = 0;
+		uint64_t dcc_stamp_fail_did    = 0;
+		uint64_t dcc_stamp_fail_tgt    = 0;
 		uint64_t held_skips        = 0;
 		uint64_t held_scans        = 0;
 		uint64_t window_ns         = 0;
