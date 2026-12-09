@@ -296,6 +296,7 @@ public:
 		if (notify_heap && heap_refs.load(std::memory_order_relaxed) != 0u) {
 			std::scoped_lock lock {heap_mutex};
 			heap_changes.push_back({info.data, serial, layout_only});
+			heap_changes_pending.store(true, std::memory_order_release);
 		}
 		NotifyDepthCopies();
 	}
@@ -348,6 +349,7 @@ public:
 	static inline std::atomic<uint64_t> state_epoch {0};
 	static inline std::atomic<uint64_t> dcc_watched_change_epoch {0};
 	static inline std::atomic<uint64_t> gpu_cleared_epoch {0};
+	static inline std::atomic<bool>     heap_changes_pending {false};
 	static inline ImageChangeJournal    change_journal;
 	[[nodiscard]] static uint64_t       StateEpoch() noexcept { return state_epoch.load(std::memory_order_relaxed); }
 	void HeapChanged() const {

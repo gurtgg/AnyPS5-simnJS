@@ -207,9 +207,10 @@ private:
 		uint64_t                                   gpu       = 0;
 		uint64_t                                   clears    = 0;
 		uint64_t                                   metas     = 0;
-		uint64_t                                   hot       = 0;
-		uint64_t                                   cpu       = 0;
-		uint64_t                                   gc        = 0;
+		uint64_t                                   hot        = 0;
+		uint64_t                                   cpu        = 0;
+		uint64_t                                   global_cpu = 0;
+		uint64_t                                   gc         = 0;
 		uint32_t                                   frame     = 0;
 		GuestRange                                 image_data {};
 		GuestRange                                 image_meta {};
@@ -422,6 +423,13 @@ private:
 		uint64_t dcc_stamp_fail_unreg  = 0;
 		uint64_t dcc_stamp_fail_did    = 0;
 		uint64_t dcc_stamp_fail_tgt    = 0;
+		uint64_t dcc_stamp_fail_noep   = 0;
+		uint64_t dcc_hold_fail_inv     = 0;
+		uint64_t dcc_hold_fail_tgt     = 0;
+		uint64_t dcc_hold_fail_ver     = 0;
+		uint64_t dcc_hold_fail_ep      = 0;
+		uint64_t dcc_hold_fail_gpu     = 0;
+		uint64_t dcc_hold_fail_cpu     = 0;
 		uint64_t held_skips        = 0;
 		uint64_t held_scans        = 0;
 		uint64_t window_ns         = 0;
