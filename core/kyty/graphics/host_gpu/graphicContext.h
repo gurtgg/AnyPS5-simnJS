@@ -50,6 +50,8 @@ struct GraphicContext {
 	vk::Device                         device                                = nullptr;
 	VmaAllocator                       allocator                             = nullptr;
 	VmaAllocator                       spill_allocator                       = nullptr;
+	VmaPool                            small_texture_pool                    = nullptr;
+	uint32_t                           small_texture_pool_memory_type        = UINT32_MAX;
 	std::unique_ptr<DriverMemoryReport> driver_memory_report;
 	bool                               memory_budget_ext_enabled             = false;
 	bool                               memory_priority_ext_enabled           = false;
@@ -286,8 +288,10 @@ struct VulkanImage {
 	std::vector<VulkanImageState> subresource_states;
 	MemoryTelemetry::Allocation   charge;
 	VmaAllocation                allocation = nullptr;
-	bool recyclable = false;
-	bool spilled    = false;
+	bool            recyclable        = false;
+	bool            spilled           = false;
+	ImageAllocation allocation_policy = ImageAllocation::PreferDevice;
+	bool            small_pool        = false;
 };
 
 inline bool GraphicContext::ImageCountsAgainstLocalBudget(const VulkanImage& image) const {

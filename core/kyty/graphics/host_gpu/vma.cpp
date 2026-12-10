@@ -40,16 +40,21 @@ namespace Libs::Graphics {
 namespace {
 
 struct RecycledImage {
-	vk::ImageCreateInfo create;
-	VkImage             image      = VK_NULL_HANDLE;
-	VmaAllocation       allocation = nullptr;
+	vk::ImageCreateInfo         create;
+	VkImage                     image             = VK_NULL_HANDLE;
+	VmaAllocation               allocation        = nullptr;
 	MemoryTelemetry::Allocation charge;
+	ImageAllocation             allocation_policy = ImageAllocation::PreferDevice;
+	bool                        small_pool        = false;
 };
 
-constexpr size_t   RecycledImagesMax     = 32;
-constexpr uint64_t RecycledImageBytesMax = 256ull * 1024 * 1024;
-constexpr uint64_t LargeHeap             = 4ull << 30u;
-constexpr uint64_t LargeHeapBlockSize    = 64ull << 20u;
+constexpr size_t   RecycledImagesMax         = 128;
+constexpr uint64_t RecycledImageBytesMax     = 256ull * 1024 * 1024;
+constexpr uint64_t LargeHeap                 = 4ull << 30u;
+constexpr uint64_t LargeHeapBlockSize        = 64ull << 20u;
+constexpr uint64_t SpillHeapBlockSize        = 8ull << 20u;
+constexpr uint64_t SmallTexturePoolBlockSize = 16ull << 20u;
+constexpr uint64_t SmallTextureMaxBytes      = 128ull << 10u;
 
 std::mutex                 g_recycled_mutex;
 std::vector<RecycledImage> g_recycled;
@@ -273,9 +278,41 @@ bool GraphicContext::CreateAllocator() {
 		return false;
 	}
 	if (memory_budget_ext_enabled) m_local_memory_budget.Initialize(physical_device, physical_device_properties, MemoryBudgetCap());
+	if (maintenance4_enabled) {
+		VkImageCreateInfo sample_image {};
+		sample_image.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+		sample_image.imageType     = VK_IMAGE_TYPE_2D;
+		sample_image.format        = VK_FORMAT_R8G8B8A8_UNORM;
+		sample_image.extent        = {64, 64, 1};
+		sample_image.mipLevels     = 1;
+		sample_image.arrayLayers   = 1;
+		sample_image.samples       = VK_SAMPLE_COUNT_1_BIT;
+		sample_image.tiling        = VK_IMAGE_TILING_OPTIMAL;
+		sample_image.usage         = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		sample_image.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+		sample_image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		VmaAllocationCreateInfo sample_alloc {};
+		sample_alloc.usage   = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		uint32_t memory_type = UINT32_MAX;
+		if (vmaFindMemoryTypeIndexForImageInfo(allocator, &sample_image, &sample_alloc, &memory_type) == VK_SUCCESS &&
+		    memory_type < physical_device_memory_properties.memoryTypeCount &&
+		    IsLocalMemoryType(memory_type)) {
+			VmaPoolCreateInfo pool_info {};
+			pool_info.memoryTypeIndex = memory_type;
+			pool_info.blockSize       = SmallTexturePoolBlockSize;
+			pool_info.priority        = memory_priority_ext_enabled ? 0.35f : 0.0f;
+			if (vmaCreatePool(allocator, &pool_info, &small_texture_pool) == VK_SUCCESS) {
+				small_texture_pool_memory_type = memory_type;
+			} else {
+				small_texture_pool             = nullptr;
+				small_texture_pool_memory_type = UINT32_MAX;
+			}
+		}
+	}
 	if (std::any_of(heap_limits.begin(), heap_limits.end(), [](VkDeviceSize limit) { return limit != VK_WHOLE_SIZE; })) {
-		info.pHeapSizeLimit = nullptr;
-		const auto spill    = static_cast<vk::Result>(vmaCreateAllocator(&info, &spill_allocator));
+		info.pHeapSizeLimit              = nullptr;
+		info.preferredLargeHeapBlockSize = SpillHeapBlockSize;
+		const auto spill                 = static_cast<vk::Result>(vmaCreateAllocator(&info, &spill_allocator));
 		if (spill != vk::Result::eSuccess) {
 			std::fprintf(stderr, "Vulkan memory: no spill allocator (%s): an allocation past the heap limits fails\n",
 			             vk::to_string(spill).c_str());
@@ -291,6 +328,11 @@ void GraphicContext::DestroyAllocator() {
 		return;
 	}
 	DestroyRecycledImages(allocator);
+	if (small_texture_pool != nullptr) {
+		vmaDestroyPool(allocator, small_texture_pool);
+		small_texture_pool             = nullptr;
+		small_texture_pool_memory_type = UINT32_MAX;
+	}
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
 	if (spill_allocator != nullptr) {
@@ -504,6 +546,32 @@ static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
 	return graphics.NonDeviceLocalMemoryTypes();
 }
 
+static bool FitsSmallTexturePool(const GraphicContext& graphics, const vk::ImageCreateInfo& image_info,
+                                 ImageAllocation allocation) {
+	constexpr auto unsupported_flags = vk::ImageCreateFlagBits::eSparseBinding |
+	                                   vk::ImageCreateFlagBits::eSparseResidency |
+	                                   vk::ImageCreateFlagBits::eSparseAliased |
+	                                   vk::ImageCreateFlagBits::eDisjoint |
+	                                   vk::ImageCreateFlagBits::eProtected;
+	if (graphics.small_texture_pool == nullptr || graphics.small_texture_pool_memory_type == UINT32_MAX ||
+	    !graphics.maintenance4_enabled || allocation == ImageAllocation::PreferDevice ||
+	    image_info.pNext != nullptr || image_info.tiling != vk::ImageTiling::eOptimal ||
+	    image_info.samples != vk::SampleCountFlagBits::e1 || (image_info.flags & unsupported_flags) ||
+	    !(image_info.usage & vk::ImageUsageFlagBits::eSampled) ||
+	    (image_info.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment) ||
+	    image_info.extent.width > 512u || image_info.extent.height > 512u ||
+	    image_info.extent.depth > 16u || image_info.arrayLayers > 6u) {
+		return false;
+	}
+	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
+	const auto details = graphics.device.getImageMemoryRequirements<vk::MemoryRequirements2,
+	                                                               vk::MemoryDedicatedRequirements>(query);
+	const auto& requirements = details.get<vk::MemoryRequirements2>().memoryRequirements;
+	const auto& dedicated    = details.get<vk::MemoryDedicatedRequirements>();
+	return !dedicated.requiresDedicatedAllocation && requirements.size <= SmallTextureMaxBytes &&
+	       (requirements.memoryTypeBits & (uint32_t {1} << graphics.small_texture_pool_memory_type)) != 0u;
+}
+
 #if defined(_WIN32)
 struct LocalImageSpillPlan {
 	uint32_t types       = 0;
@@ -578,27 +646,34 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	const auto category = (image_info.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment)
 	                          ? MemoryTelemetry::Kind::Depth
 	                          : heap_texture ? MemoryTelemetry::Kind::HeapTexture : MemoryTelemetry::Kind::Texture;
-	const bool  render_or_depth = category == MemoryTelemetry::Kind::Depth ||
-	                              static_cast<bool>(image_info.usage & vk::ImageUsageFlagBits::eColorAttachment);
-	const float main_priority   = render_or_depth ? 1.0f : heap_texture ? 0.2f : 0.35f;
-	const float spill_priority  = render_or_depth ? 0.5f : 0.1f;
+	const bool depth_attachment = category == MemoryTelemetry::Kind::Depth;
+	const bool prefer_device_target =
+	    depth_attachment || (allocation == ImageAllocation::PreferDevice &&
+	                         static_cast<bool>(image_info.usage & vk::ImageUsageFlagBits::eColorAttachment));
+	const float main_priority  = prefer_device_target ? 1.0f : heap_texture ? 0.2f : 0.35f;
+	const float spill_priority = prefer_device_target ? 0.5f : 0.1f;
 
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags    = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 	alloc_info.usage    = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 	alloc_info.priority = memory_priority_ext_enabled ? main_priority : 0.0f;
 
-	vk::Image::CType native_image = VK_NULL_HANDLE;
+	const bool       wants_small_pool = FitsSmallTexturePool(*this, image_info, allocation);
+	bool             from_small_pool  = false;
+	vk::Image::CType native_image     = VK_NULL_HANDLE;
 	if (Recyclable(image_info)) {
 		std::lock_guard lock(g_recycled_mutex);
 		const auto      found =
 		    std::find_if(g_recycled.begin(), g_recycled.end(), [&](const auto& entry) {
-			    return SameCreateInfo(entry.create, image_info);
+			    return SameCreateInfo(entry.create, image_info) &&
+			           entry.allocation_policy == allocation &&
+			           entry.small_pool == wants_small_pool;
 		    });
 		if (found != g_recycled.end()) {
 			native_image     = found->image;
 			image.allocation = found->allocation;
-			image.charge = found->charge;
+			image.charge     = found->charge;
+			from_small_pool  = found->small_pool;
 			image.charge.Reclassify(category);
 			g_recycled_bytes -= found->charge.bytes;
 			g_recycled.erase(found);
@@ -627,7 +702,8 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		const uint32_t pressure_spill_types = texture ? TextureSpillTypes(*this) : 0;
 		if (pressure_spill_types != 0) {
 			VmaAllocationCreateInfo spill_info {};
-			spill_info.flags          = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+			spill_info.flags          = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT |
+			                            VMA_ALLOCATION_CREATE_STRATEGY_MIN_MEMORY_BIT;
 			spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 			spill_info.memoryTypeBits = pressure_spill_types;
 			spill_info.priority       = memory_priority_ext_enabled ? spill_priority : 0.0f;
@@ -635,6 +711,15 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
 			result = static_cast<vk::Result>(pressure_spill_result);
 			image.spilled = result == vk::Result::eSuccess;
+		}
+		if (result != vk::Result::eSuccess && wants_small_pool) {
+			VmaAllocationCreateInfo pool_alloc {};
+			pool_alloc.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+			pool_alloc.pool  = small_texture_pool;
+			main_result =
+			    vmaCreateImage(allocator, create, &pool_alloc, &native_image, &image.allocation, &info);
+			result          = static_cast<vk::Result>(main_result);
+			from_small_pool = result == vk::Result::eSuccess;
 		}
 		if (result != vk::Result::eSuccess) {
 			main_result =
@@ -650,6 +735,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		if (result != vk::Result::eSuccess && spill_allocator != nullptr) {
 			host_fallback_types = NonDeviceLocalMemoryTypes();
 			VmaAllocationCreateInfo spill_info {};
+			spill_info.flags          = VMA_ALLOCATION_CREATE_STRATEGY_MIN_MEMORY_BIT;
 			spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 			spill_info.memoryTypeBits = host_fallback_types;
 			spill_info.priority       = memory_priority_ext_enabled ? spill_priority : 0.0f;
@@ -673,7 +759,6 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 				result = static_cast<vk::Result>(unrestricted_fallback_result);
 			}
 #if defined(_WIN32)
-			const bool depth_attachment = category == MemoryTelemetry::Kind::Depth;
 			if ((depth_attachment || (image_info.usage & vk::ImageUsageFlagBits::eSampled)) &&
 			    main_retry_result == VK_ERROR_OUT_OF_DEVICE_MEMORY && host_fallback_result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
 				static std::mutex local_spill_mutex;
@@ -756,8 +841,10 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	image.mip_levels = image_info.mipLevels;
 	image.samples    = static_cast<uint32_t>(image_info.samples);
 	image.usage      = image_info.usage;
-	image.recyclable = Recyclable(image_info) && !image.spilled;
-	image.flags      = image_info.flags;
+	image.recyclable        = Recyclable(image_info) && !image.spilled;
+	image.allocation_policy = allocation;
+	image.small_pool        = from_small_pool;
+	image.flags             = image_info.flags;
 	image.state      = {.layout = image_info.initialLayout};
 	image.subresource_states.clear();
 
@@ -780,9 +867,10 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	create.usage         = image.usage;
 	create.sharingMode   = vk::SharingMode::eExclusive;
 	create.initialLayout = vk::ImageLayout::eUndefined;
-	if (image.recyclable) {
+	if (image.recyclable && !LocalMemoryCrowded()) {
 		std::lock_guard lock(g_recycled_mutex);
-		g_recycled.push_back({create, image.image, image.allocation, image.charge});
+		g_recycled.push_back({create, image.image, image.allocation, image.charge,
+		                      image.allocation_policy, image.small_pool});
 		g_recycled_bytes += image.charge.bytes;
 		while (g_recycled.size() > RecycledImagesMax || g_recycled_bytes > RecycledImageBytesMax) {
 			const auto& oldest = g_recycled.front();
@@ -793,10 +881,12 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	} else {
 		Graveyard().Push(image.spilled ? spill_allocator : allocator, image.image, image.allocation, image.charge);
 	}
-	image.charge = {};
-	image.image      = nullptr;
-	image.allocation = nullptr;
-	image.spilled    = false;
+	image.charge            = {};
+	image.image             = nullptr;
+	image.allocation        = nullptr;
+	image.spilled           = false;
+	image.allocation_policy = ImageAllocation::PreferDevice;
+	image.small_pool        = false;
 }
 
 bool GraphicContext::TrimRecycledImages() {

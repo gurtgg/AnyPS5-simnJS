@@ -430,6 +430,157 @@ const char* CheckBufferCharges(GraphicContext& graphics, CommandScheduler& sched
 	return nullptr;
 }
 
+const char* CheckImageRecyclePolicy(GraphicContext& graphics) {
+	vk::ImageCreateInfo color_info {};
+	color_info.imageType     = vk::ImageType::e2D;
+	color_info.format        = vk::Format::eR8G8B8A8Unorm;
+	color_info.extent        = vk::Extent3D {64, 64, 1};
+	color_info.mipLevels     = 1;
+	color_info.arrayLayers   = 1;
+	color_info.samples       = vk::SampleCountFlagBits::e1;
+	color_info.tiling        = vk::ImageTiling::eOptimal;
+	color_info.usage         = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
+	                           vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eColorAttachment;
+	color_info.sharingMode   = vk::SharingMode::eExclusive;
+	color_info.initialLayout = vk::ImageLayout::eUndefined;
+
+	const bool expect_small_pool = graphics.small_texture_pool != nullptr;
+	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 0);
+	(void)graphics.TrimRecycledImages();
+
+	VulkanImage texture {};
+	VulkanImage target {};
+	VulkanImage reused_texture {};
+	VulkanImage second_texture {};
+	VulkanImage reused_target {};
+	VulkanImage heap_texture {};
+	VulkanImage heap_target {};
+	VulkanImage crowded {};
+	const auto  cleanup = [&] {
+		for (auto* image: {&texture, &target, &reused_texture, &second_texture, &reused_target,
+		                   &heap_texture, &heap_target, &crowded}) {
+			if (image->image != nullptr) {
+				graphics.DeleteImage(*image);
+			}
+		}
+		(void)graphics.TrimRecycledImages();
+	};
+
+	if (!graphics.CreateImage(color_info, texture, ImageAllocation::Texture)) {
+		cleanup();
+		return "could not create small sampled color image for recycle policy check";
+	}
+	if (!texture.recyclable || texture.allocation_policy != ImageAllocation::Texture ||
+	    texture.small_pool != expect_small_pool) {
+		cleanup();
+		return "small sampled color image did not record Texture pool placement";
+	}
+	const auto texture_handle = texture.image;
+	graphics.DeleteImage(texture);
+	if (graphics.RecycledImageCount() != 1) {
+		cleanup();
+		return "deleted small sampled color image did not enter the recycle pool";
+	}
+
+	if (!graphics.CreateImage(color_info, target, ImageAllocation::PreferDevice)) {
+		cleanup();
+		return "could not create PreferDevice target image with matching create info";
+	}
+	if (target.image == texture_handle || target.small_pool ||
+	    target.allocation_policy != ImageAllocation::PreferDevice || graphics.RecycledImageCount() != 1) {
+		cleanup();
+		return "PreferDevice target reused a recycled Texture pool image";
+	}
+
+	if (!graphics.CreateImage(color_info, reused_texture, ImageAllocation::Texture)) {
+		cleanup();
+		return "could not reuse recycled Texture image";
+	}
+	if (reused_texture.image != texture_handle || reused_texture.small_pool != expect_small_pool ||
+	    reused_texture.allocation_policy != ImageAllocation::Texture || graphics.RecycledImageCount() != 0) {
+		cleanup();
+		return "Texture allocation did not reuse its matching recycled pool image";
+	}
+
+	const auto target_handle = target.image;
+	graphics.DeleteImage(target);
+	if (graphics.RecycledImageCount() != 1) {
+		cleanup();
+		return "deleted PreferDevice target did not enter the recycle pool";
+	}
+
+	if (!graphics.CreateImage(color_info, second_texture, ImageAllocation::Texture)) {
+		cleanup();
+		return "could not create Texture image while a recycled target was cached";
+	}
+	if (second_texture.image == target_handle || second_texture.small_pool != expect_small_pool ||
+	    second_texture.allocation_policy != ImageAllocation::Texture || graphics.RecycledImageCount() != 1) {
+		cleanup();
+		return "Texture allocation reused a recycled PreferDevice target";
+	}
+
+	if (!graphics.CreateImage(color_info, reused_target, ImageAllocation::PreferDevice)) {
+		cleanup();
+		return "could not reuse recycled PreferDevice target";
+	}
+	if (reused_target.image != target_handle || reused_target.small_pool ||
+	    reused_target.allocation_policy != ImageAllocation::PreferDevice || graphics.RecycledImageCount() != 0) {
+		cleanup();
+		return "PreferDevice target did not reuse its matching recycled target";
+	}
+
+	graphics.DeleteImage(reused_texture);
+	graphics.DeleteImage(second_texture);
+	graphics.DeleteImage(reused_target);
+	(void)graphics.TrimRecycledImages();
+
+	if (!graphics.CreateImage(color_info, heap_texture, ImageAllocation::HeapTexture)) {
+		cleanup();
+		return "could not create HeapTexture image for recycle policy check";
+	}
+	if (!heap_texture.recyclable || heap_texture.allocation_policy != ImageAllocation::HeapTexture ||
+	    heap_texture.small_pool != expect_small_pool) {
+		cleanup();
+		return "small HeapTexture image did not record HeapTexture pool placement";
+	}
+	const auto heap_handle = heap_texture.image;
+	graphics.DeleteImage(heap_texture);
+	if (graphics.RecycledImageCount() != 1) {
+		cleanup();
+		return "deleted HeapTexture image did not enter the recycle pool";
+	}
+
+	if (!graphics.CreateImage(color_info, heap_target, ImageAllocation::PreferDevice)) {
+		cleanup();
+		return "could not create PreferDevice target while a recycled HeapTexture was cached";
+	}
+	if (heap_target.image == heap_handle || heap_target.small_pool ||
+	    heap_target.allocation_policy != ImageAllocation::PreferDevice || graphics.RecycledImageCount() != 1) {
+		cleanup();
+		return "PreferDevice target reused a recycled HeapTexture pool image";
+	}
+
+	graphics.DeleteImage(heap_target);
+	(void)graphics.TrimRecycledImages();
+
+	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 6 * GiB);
+	if (!graphics.CreateImage(color_info, crowded, ImageAllocation::PreferDevice)) {
+		cleanup();
+		return "could not create image for crowded recycle bypass check";
+	}
+	if (!crowded.recyclable) {
+		cleanup();
+		return "crowded recycle bypass check expected a recyclable image";
+	}
+	graphics.DeleteImage(crowded);
+	if (graphics.RecycledImageCount() != 0) {
+		cleanup();
+		return "deleted image entered the recycle pool while local memory was crowded";
+	}
+	(void)graphics.TrimRecycledImages();
+	return nullptr;
+}
+
 const char* CheckVramBudget(GraphicContext& graphics, TextureCache& textures, BufferCache& buffers) {
 	const auto tex_stop_large  = VramBudgetTestAccess::TextureStop(textures);
 	const auto tex_pressure_large = VramBudgetTestAccess::TexturePressure(textures);
@@ -508,7 +659,7 @@ const char* CheckVramBudget(GraphicContext& graphics, TextureCache& textures, Bu
 	if (graphics.RecycledImageCount() != 0) {
 		return "pressure GC pass did not drain the recycled image pool";
 	}
-	return nullptr;
+	return CheckImageRecyclePolicy(graphics);
 }
 
 bool CanSpill(const GraphicContext& graphics, const VulkanImage& backing) {
