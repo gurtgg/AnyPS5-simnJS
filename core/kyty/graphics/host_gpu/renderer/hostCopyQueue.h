@@ -78,6 +78,7 @@ public:
 		KYTY_FRAME_STAGE(WaitCopies);
 		m_completed.WaitFor(count);
 	}
+	[[nodiscard]] uint64_t Queued() const noexcept { return m_queued + m_pending.count; }
 	[[nodiscard]] uint64_t Published() const noexcept { return m_published.load(std::memory_order_relaxed); }
 	[[nodiscard]] uint64_t Completed() const noexcept { return m_completed.Load(); }
 	void Drain() {

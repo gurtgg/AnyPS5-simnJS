@@ -69,6 +69,19 @@ struct BufferCacheTestAccess {
 		return std::any_of(cache.m_pending_gpu_labels.begin(), cache.m_pending_gpu_labels.end(),
 		                   [seq](const BufferCache::PendingGpuLabel& entry) { return entry.seq == seq; });
 	}
+	static void PushAheadMirrorRequest(BufferCache& cache, uint64_t address) {
+		cache.m_ahead_mirror_requests.Push(address);
+	}
+	static void RestoreSubmitHook(BufferCache& cache, CommandScheduler& scheduler) {
+		scheduler.SetSubmitHook(
+		    [](void* self, Libs::Graphics::CommandBuffer& command, SubmitInfo& submit) {
+			    auto* cache_ptr = static_cast<BufferCache*>(self);
+			    cache_ptr->RecordMirrorCopies(command);
+			    cache_ptr->SubmitGuestMirror(submit);
+		    },
+		    &cache,
+		    [](void* self) { return static_cast<const BufferCache*>(self)->HasPendingMirrorWork(); });
+	}
 	struct ScopedMainQueueInFlight {
 		BufferCache& cache;
 		uint64_t     batch_id;
@@ -1276,8 +1289,286 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 	return failure;
 }
 
+const char* ProbeWideDeferredLabelAndEmptyFlush(GraphicContext& graphics) {
+	constexpr uint64_t Page         = 0x4000;
+	constexpr uint64_t Mapped       = 0x400000;
+	constexpr int      CpuReadWrite = 0x03;
+	constexpr uint32_t InitialVal   = 0x11111111u;
+	constexpr uint32_t TargetWord   = 0x77665544u;
+	constexpr uint32_t OverwriteVal = 0x22334455u;
+	constexpr uint32_t DoneMarker   = 0xCAFEBEEFu;
+	constexpr uint32_t MemEqual     = 0x13u;
+	constexpr std::array<uint32_t, 4> WideWords {0x10101010u, 0x20202020u, TargetWord, 0x40404040u};
+
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, Mapped, CpuReadWrite, 0) == 0 && guest != nullptr,
+	        "could not map guest memory for wide deferred label and empty-flush tests");
+	std::memset(guest, 0, Mapped);
+	const auto raw           = reinterpret_cast<uint64_t>(guest);
+	const auto unit_label    = raw + Page;
+	const auto wide_label    = raw + 2 * Page;
+	const auto wide_label_ok = raw + 3 * Page;
+	const auto done_addr     = raw + 4 * Page;
+	const auto done_ok_addr  = raw + 5 * Page;
+	const auto ahead_addr    = raw + 6 * Page;
+	const auto low           = [](uint64_t value) { return static_cast<uint32_t>(value); };
+	const auto high          = [](uint64_t value) { return static_cast<uint32_t>(value >> 32u); };
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu       = renderer.GetGpu();
+		auto& scheduler = renderer.GetCommandScheduler();
+		auto& buffers   = renderer.GetBufferCache();
+
+		const auto read_word = [&](uint64_t address) {
+			std::optional<uint32_t> value;
+			gpu.SendUrgentCommandSync([&] {
+				if (!scheduler.HasPendingGuestOperations(address, sizeof(uint32_t)) &&
+				    buffers.NoGpuBytesNow(address, sizeof(uint32_t))) {
+					value = *reinterpret_cast<const volatile uint32_t*>(address);
+				}
+			}, false);
+			return value;
+		};
+		const auto wait_word = [&](uint64_t address, uint32_t expected) {
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			for (;;) {
+				if (read_word(address) == expected) return true;
+				if (std::chrono::steady_clock::now() >= deadline) return false;
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		};
+
+		const std::array<uint32_t, 1> nop_cmd {0x80000000u};
+		gpu.Submit(nop_cmd);
+		gpu.WaitForIdle();
+
+		gpu.SendCommandSync([&] {
+			(void)buffers.ObtainRange(unit_label, sizeof(WideWords), true, true);
+			buffers.FillBuffer(unit_label, sizeof(WideWords), InitialVal, false);
+			if (!buffers.TryWriteGpuOrderedData(unit_label, WideWords.data(), sizeof(WideWords))) {
+				failure = "TryWriteGpuOrderedData failed for 16-byte deferred label";
+			} else {
+				scheduler.DeferLabelWrite([] {}, unit_label, std::span<const uint32_t>(WideWords),
+				                          CommandScheduler::LabelProducer::WriteData, true);
+				const auto before = scheduler.FindPendingLabel(unit_label + 8, sizeof(uint32_t));
+				if (!before || !before->gpu_ordered || before->value != TargetWord) {
+					failure = "FindPendingLabel did not return expected third word of 16-byte gpu-ordered label";
+				} else {
+					buffers.FillBuffer(unit_label + 8, sizeof(uint32_t), OverwriteVal, false);
+					if (scheduler.FindPendingLabel(unit_label + 8, sizeof(uint32_t)).has_value()) {
+						failure = "FindPendingLabel still returned overwritten third word of >8-byte deferred label";
+					} else if (scheduler.FindPendingLabel(unit_label, sizeof(uint32_t)).has_value()) {
+						failure = "FindPendingLabel still returned first word after invalidating >8-byte deferred label";
+					}
+				}
+			}
+			scheduler.Flush();
+			scheduler.Finish();
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, unit_label, sizeof(WideWords));
+		});
+
+		if (failure == nullptr) {
+			gpu.SendCommandSync([&] {
+				(void)buffers.ObtainRange(wide_label, sizeof(WideWords), true, true);
+				buffers.FillBuffer(wide_label, sizeof(WideWords), InitialVal, false);
+				(void)buffers.ObtainRange(wide_label_ok, sizeof(WideWords), true, true);
+				buffers.FillBuffer(wide_label_ok, sizeof(WideWords), InitialVal, false);
+				scheduler.Flush();
+			});
+
+			const std::array<uint32_t, 27> overwritten_wait_cmd {
+			    KYTY_PM4(8, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(wide_label), high(wide_label),
+			    WideWords[0], WideWords[1], WideWords[2], WideWords[3],
+			    KYTY_PM4(7, Pm4::IT_DMA_DATA, 0), 2u << 29u, OverwriteVal, 0u,
+			    low(wide_label + 8), high(wide_label + 8), sizeof(uint32_t),
+			    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), MemEqual, low(wide_label + 8), high(wide_label + 8),
+			    TargetWord, UINT32_MAX, 0u,
+			    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(done_addr), high(done_addr), DoneMarker,
+			};
+			gpu.Submit(overwritten_wait_cmd);
+			std::this_thread::sleep_for(std::chrono::milliseconds(40));
+			if (read_word(done_addr) != 0u) {
+				failure = "WAIT_REG_MEM falsely woke on invalidated >8-byte deferred label word";
+			}
+
+			gpu.SendCommandSync([&] {
+				buffers.FillBuffer(wide_label + 8, sizeof(uint32_t), TargetWord, false);
+				scheduler.Flush();
+			});
+			if (failure == nullptr && !wait_word(done_addr, DoneMarker)) {
+				failure = "WAIT_REG_MEM did not complete after GPU wrote TargetWord to wide_label + 8";
+			}
+			gpu.WaitForIdle();
+
+			if (failure == nullptr) {
+				const std::array<uint32_t, 20> ok_wait_cmd {
+				    KYTY_PM4(8, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(wide_label_ok), high(wide_label_ok),
+				    WideWords[0], WideWords[1], WideWords[2], WideWords[3],
+				    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), MemEqual, low(wide_label_ok + 8), high(wide_label_ok + 8),
+				    TargetWord, UINT32_MAX, 0u,
+				    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(done_ok_addr), high(done_ok_addr), DoneMarker,
+				};
+				gpu.Submit(ok_wait_cmd);
+				if (!wait_word(done_ok_addr, DoneMarker)) {
+					failure = "WAIT_REG_MEM did not complete for non-invalidated >8-byte deferred label";
+				}
+				gpu.WaitForIdle();
+			}
+
+			gpu.SendCommandSync([&] {
+				BufferCacheTestAccess::DiscardGpuWrites(buffers, wide_label, sizeof(WideWords));
+				BufferCacheTestAccess::DiscardGpuWrites(buffers, wide_label_ok, sizeof(WideWords));
+			});
+		}
+
+		const auto flush_to_clean = [&] {
+			gpu.SendCommandSync([&] { scheduler.Flush(); });
+			gpu.WaitForIdle();
+		};
+
+		bool     has_work  = true;
+		uint64_t tick_prev = 0;
+		if (failure == nullptr) {
+			flush_to_clean();
+			gpu.SendCommandSync([&] {
+				has_work  = scheduler.HasWorkOnCurrentTick();
+				tick_prev = scheduler.CurrentTick();
+			});
+			if (has_work) {
+				failure = "HasWorkOnCurrentTick reported work on an empty tick after flush";
+			} else {
+				gpu.Submit(nop_cmd);
+				gpu.WaitForIdle();
+				uint64_t tick_after = 0;
+				gpu.SendCommandSync([&] { tick_after = scheduler.CurrentTick(); });
+				if (tick_after != tick_prev) {
+					failure = "empty BufferFlush advanced scheduler tick with no pending work";
+				}
+			}
+		}
+
+		if (failure == nullptr) {
+			if (auto* mirror = buffers.GetGuestMirror(); mirror != nullptr) {
+				const auto block_size  = mirror->BlockSize();
+				const auto mirror_addr = Common::AlignUp(raw + 0x100000u, block_size);
+				if (mirror_addr + block_size <= raw + Mapped && mirror->Holds(mirror_addr, block_size)) {
+					flush_to_clean();
+					bool pending_binds = false;
+					bool pending_work  = false;
+					gpu.SendCommandSync([&] {
+						mirror->NoteRange(mirror_addr, block_size);
+						pending_binds = mirror->HasPendingBinds();
+						pending_work  = buffers.HasPendingMirrorWork();
+						has_work      = scheduler.HasWorkOnCurrentTick();
+						tick_prev     = scheduler.CurrentTick();
+					});
+					if (pending_binds) {
+						if (!pending_work || !has_work) {
+							failure = "HasWorkOnCurrentTick missed pending GuestMirror sparse bind work";
+						} else {
+							gpu.Submit(nop_cmd);
+							gpu.WaitForIdle();
+							uint64_t tick_after        = 0;
+							bool     binds_after_flush = true;
+							gpu.SendCommandSync([&] {
+								tick_after        = scheduler.CurrentTick();
+								binds_after_flush = mirror->HasPendingBinds();
+							});
+							if (tick_after <= tick_prev) {
+								failure = "BufferFlush skipped submit despite pending GuestMirror sparse binds";
+							} else if (binds_after_flush) {
+								failure = "GuestMirror sparse binds remained pending after BufferFlush";
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if (failure == nullptr) {
+			flush_to_clean();
+			bool pending_work = false;
+			gpu.SendCommandSync([&] {
+				BufferCacheTestAccess::PushAheadMirrorRequest(buffers, ahead_addr);
+				pending_work = buffers.HasPendingMirrorWork();
+				has_work     = scheduler.HasWorkOnCurrentTick();
+				tick_prev    = scheduler.CurrentTick();
+			});
+			if (!pending_work || !has_work) {
+				failure = "HasWorkOnCurrentTick missed pending ahead-mirror request";
+			} else {
+				gpu.Submit(nop_cmd);
+				gpu.WaitForIdle();
+				uint64_t tick_after       = 0;
+				bool     work_after_flush = true;
+				gpu.SendCommandSync([&] {
+					tick_after       = scheduler.CurrentTick();
+					work_after_flush = buffers.HasPendingMirrorWork();
+				});
+				if (tick_after <= tick_prev) {
+					failure = "BufferFlush skipped submit despite pending ahead-mirror request";
+				} else if (work_after_flush) {
+					failure = "ahead-mirror request remained pending after BufferFlush";
+				}
+			}
+		}
+
+		if (failure == nullptr) {
+			flush_to_clean();
+			std::atomic<bool> custom_called {false};
+			struct RestoreHookGuard {
+				GuestGpu&         gpu;
+				BufferCache&      buffers;
+				CommandScheduler& scheduler;
+				~RestoreHookGuard() {
+					gpu.SendCommandSync([&] {
+						BufferCacheTestAccess::RestoreSubmitHook(buffers, scheduler);
+					});
+				}
+			} restore_guard {gpu, buffers, scheduler};
+
+			gpu.SendCommandSync([&] {
+				scheduler.SetSubmitHook(
+				    [](void* userdata, Libs::Graphics::CommandBuffer&, SubmitInfo&) {
+					    static_cast<std::atomic<bool>*>(userdata)->store(true, std::memory_order_release);
+				    },
+				    &custom_called);
+				has_work  = scheduler.HasWorkOnCurrentTick();
+				tick_prev = scheduler.CurrentTick();
+			});
+			if (!has_work) {
+				failure = "HasWorkOnCurrentTick returned false for custom SubmitHook without has_work predicate";
+			} else {
+				gpu.Submit(nop_cmd);
+				gpu.WaitForIdle();
+				uint64_t tick_after = 0;
+				gpu.SendCommandSync([&] { tick_after = scheduler.CurrentTick(); });
+				if (!custom_called.load(std::memory_order_acquire)) {
+					failure = "custom SubmitHook was not invoked on BufferFlush";
+				} else if (tick_after <= tick_prev) {
+					failure = "BufferFlush did not advance tick for custom SubmitHook";
+				}
+			}
+		}
+
+		gpu.SendCommandSync([&] { scheduler.Finish(); });
+		renderer.UnmapMemory(raw, Mapped);
+	}
+
+	Require(sceKernelMunmap(raw, Mapped) == 0, "could not unmap wide deferred label and empty-flush test memory");
+	return failure;
+}
+
 extern "C" int RunKytyGpuOrderedReleaseMemTest() {
-	return RunProbe("kyty_shim_gpu_ordered_release_mem", ProbeGpuOrderedReleaseMem);
+	return RunProbe("kyty_shim_gpu_ordered_release_mem", [](GraphicContext& graphics) -> const char* {
+		if (const char* failure = ProbeGpuOrderedReleaseMem(graphics); failure != nullptr) {
+			return failure;
+		}
+		return ProbeWideDeferredLabelAndEmptyFlush(graphics);
+	});
 }
 
 extern "C" int RunKytyGuestCpuReadTest() {

@@ -206,6 +206,7 @@ public:
 	[[nodiscard]] bool     SharedQueue() const noexcept { return m_shared_queue; }
 	[[nodiscard]] uint64_t Starved() const noexcept { return m_starved.load(std::memory_order_acquire); }
 	[[nodiscard]] bool     HasSpoiled() const noexcept { return m_spoiled_blocks_pending.load(std::memory_order_acquire) != 0; }
+	[[nodiscard]] bool     HasPendingBinds() const noexcept { return m_pending_blocks.load(std::memory_order_relaxed) != 0; }
 	[[nodiscard]] Runs     TakeSpoiled();
 	[[nodiscard]] uint64_t UnrequestedBytes(uint64_t vaddr, uint64_t size) const noexcept;
 	void                   PickCold(uint64_t bytes, uint32_t older_than, Runs& victims,

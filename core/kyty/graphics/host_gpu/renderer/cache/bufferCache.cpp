@@ -561,7 +561,8 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		    cache->RecordMirrorCopies(command);
 		    cache->SubmitGuestMirror(submit);
 	    },
-	    this);
+	    this,
+	    [](void* self) { return static_cast<const BufferCache*>(self)->HasPendingMirrorWork(); });
 }
 
 BufferCache::DeviceRelease BufferCache::ReleaseDeviceMemory() {
@@ -1189,7 +1190,9 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 			return;
 		}
 		if (queue_read.slot == nullptr && tick >= m_scheduler.CurrentTick()) {
-			m_scheduler.Flush();
+			if (!gpu.DeferUrgentFlush(tick)) {
+				m_scheduler.Flush();
+			}
 		}
 	};
 	gpu.SendReadbackCommandSync([&] {
@@ -3010,7 +3013,8 @@ void BufferCache::DrainHostCopies() {
 	}
 }
 
-void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
+void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds,
+                             uint64_t label_dependency_tick) {
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
 	}
@@ -3029,7 +3033,10 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if ((value & 0xfu) == 0) {
 		(void)m_texture_cache.ClearMeta({vaddr, size});
 	}
-	if (!IsRegionGpuModified(vaddr, size)) {
+	const bool wait_label = label_dependency_tick != 0 &&
+	                        (!m_scheduler.IsFree(label_dependency_tick) ||
+	                         m_scheduler.PriorityOperationsPendingThrough(label_dependency_tick));
+	if (!IsRegionGpuModified(vaddr, size) && !wait_label) {
 		InvalidateMemory(vaddr, size);
 		m_texture_cache.InvalidateMemory(vaddr, size);
 		DrainHostCopies();
@@ -3076,7 +3083,7 @@ bool BufferCache::ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t
 }
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
-                             bool src_gds) {
+                             bool src_gds, uint64_t label_dependency_tick) {
 	const bool dst_memory = !dst_gds;
 	const bool src_memory = !src_gds;
 	if ((dst_memory && dst_vaddr == 0) || (src_memory && src_vaddr == 0) || size == 0 ||
@@ -3097,7 +3104,10 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	    m_texture_cache.CopyToImage(dst_vaddr, src_vaddr, size)) {
 		return;
 	}
-	if (src_memory && dst_memory && !IsRegionGpuModified(dst_vaddr, size) &&
+	const bool wait_label = label_dependency_tick != 0 &&
+	                        (!m_scheduler.IsFree(label_dependency_tick) ||
+	                         m_scheduler.PriorityOperationsPendingThrough(label_dependency_tick));
+	if (src_memory && dst_memory && !wait_label && !IsRegionGpuModified(dst_vaddr, size) &&
 	    !IsRegionGpuModified(src_vaddr, size) && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
 		DrainHostCopies();
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
@@ -3228,6 +3238,30 @@ void BufferCache::WriteStreamLabel(uint64_t address, const void* data, uint64_t 
 	const auto source_offset = StreamUpload(data, size, sizeof(uint32_t));
 	buffer->CopyFrom(m_scheduler.Current(), m_stream_buffer, source_offset, offset, size);
 	m_texture_cache.ApplyPartialBufferCopy(address, size, *buffer, offset);
+}
+
+bool BufferCache::TryWriteGpuOrderedData(uint64_t address, const void* data, uint64_t size) {
+	if (data == nullptr || size == 0 || (address & 3u) != 0 || (size & 3u) != 0 ||
+	    !GuestRange {address, size}.Valid() || m_texture_cache.MayHoldImages(address, size)) {
+		return false;
+	}
+	{
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		if (!m_inflight_readbacks.empty() &&
+		    InFlightReadbackTick(address, address + size) != 0) {
+			return false;
+		}
+		InvalidatePendingGpuLabelsLocked(address, size);
+	}
+	m_gpu_write_epochs.NoteWrite(address, size);
+	WriteStreamLabel(address, data, size);
+	return true;
+}
+
+bool BufferCache::HasPendingMirrorWork() const noexcept {
+	return !m_mirror_dirty.empty() || m_ahead_mirror_requests.HasPending() ||
+	       !m_pending_proactive_pages.empty() ||
+	       (m_guest_mirror != nullptr && m_guest_mirror->HasPendingBinds());
 }
 
 void BufferCache::InvalidateGpuOrderedLabels(uint64_t vaddr, uint64_t size) {

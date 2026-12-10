@@ -40,6 +40,7 @@ public:
 	void               SendCommandSync(Common::UniqueFunction<void>&& command);
 	void SendUrgentCommandSync(Common::UniqueFunction<void>&& command, bool drain_copies = true);
 	void SendReadbackCommandSync(Common::UniqueFunction<void>&& command);
+	bool DeferUrgentFlush(uint64_t tick) noexcept;
 	[[nodiscard]] bool PostReadbackCommand(Common::UniqueFunction<void>&& command);
 	void PostUrgentCommand(Common::UniqueFunction<void>&& command, bool drain_copies);
 	uint64_t WaitForOrderedOperations(uint64_t begin, uint64_t end);
@@ -254,12 +255,18 @@ private:
 	bool                          IsPublished(const GuestWrite& write) const;
 	uint64_t                      OrderedSequence(uint64_t begin, uint64_t end);
 	uint64_t                      m_cp_ordered = 0;
+	struct UrgentCommand {
+		Common::UniqueFunction<void> fn;
+		std::binary_semaphore*       done = nullptr;
+	};
 	void PostUrgentCommandSync(Common::UniqueFunction<void>&& command, bool drain_copies);
-	void                                      RunUrgentCommands();
-	std::mutex                                m_urgent_mutex;
-	std::vector<Common::UniqueFunction<void>> m_urgent_commands;
-	std::atomic_uint32_t                      m_urgent_pending {0};
-	uint32_t                                  m_urgent_drains = 0;
+	void                       RunUrgentCommands();
+	std::mutex                 m_urgent_mutex;
+	std::vector<UrgentCommand> m_urgent_commands;
+	std::atomic_uint32_t       m_urgent_pending {0};
+	uint32_t                   m_urgent_drains = 0;
+	uint64_t                   m_urgent_flush_tick = 0;
+	bool                       m_urgent_command_deferred = false;
 	std::atomic_uint64_t m_work_epoch {0};
 	HW::Context                     m_neutral_context;
 	HW::UserConfig                  m_neutral_user_config;

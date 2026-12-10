@@ -420,15 +420,16 @@ void CommandScheduler::DeferLabelWrite(Common::UniqueFunction<void>&& operation,
 }
 
 void CommandScheduler::DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
-                                       std::span<const uint32_t> words, LabelProducer producer) {
+                                       std::span<const uint32_t> words, LabelProducer producer,
+                                       bool gpu_ordered) {
 	if (words.size_bytes() <= sizeof(uint64_t)) {
 		uint64_t value = 0;
 		std::memcpy(&value, words.data(), words.size_bytes());
-		DeferLabelWrite(std::move(operation), address, words.size_bytes(), value, producer);
+		DeferLabelWrite(std::move(operation), address, words.size_bytes(), value, producer, gpu_ordered);
 		return;
 	}
 	QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, words.size_bytes(),
-	                                           std::nullopt, true, producer, words));
+	                                           std::nullopt, true, producer, words, gpu_ordered));
 }
 
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&&                     operation,
@@ -557,6 +558,7 @@ void CommandScheduler::InvalidateGpuOrderedLabels(uint64_t address, uint64_t siz
 		if (entry.gpu_ordered && entry.begin < end && address < entry.end) {
 			entry.gpu_ordered = false;
 			entry.label.reset();
+			entry.words = {};
 			m_gpu_ordered_labels.fetch_sub(1, std::memory_order_acq_rel);
 		}
 	}
@@ -878,6 +880,44 @@ bool CommandScheduler::IsFree(uint64_t tick) {
 	return m_master.IsFree(tick);
 }
 
+bool CommandScheduler::HasWorkOnCurrentTick() {
+	if (!m_deferred || m_command.IsInvalid()) {
+		return true;
+	}
+	if (m_stream.CommandCount() != m_begin_command_count || m_command.IsRendering() ||
+	    m_command.HasPendingShaderWrites()) {
+		return true;
+	}
+	if (m_host_copies != nullptr && m_host_copies->Queued() != m_begin_host_copies) {
+		return true;
+	}
+	if (m_submit_hook != nullptr &&
+	    (m_submit_work_hook == nullptr || m_submit_work_hook(m_submit_hook_data))) {
+		return true;
+	}
+	const auto tick = CurrentTick();
+#if defined(ANYPS5_KYTY)
+	if (m_last_flip_tick == tick) {
+		return true;
+	}
+#endif
+	if (m_guest_write_count.load(std::memory_order_acquire) != 0) {
+		Common::ScopedLock lock(m_guest_writes_mutex);
+		if (!m_guest_writes.empty() && m_guest_writes.back().tick == tick) {
+			return true;
+		}
+	}
+	{
+		Common::ScopedLock lock(m_operation_mutex);
+		if (m_priority_active_tick == tick ||
+		    (!m_priority_operations.empty() && m_priority_operations.back().tick == tick) ||
+		    (!m_pending_operations.empty() && m_pending_operations.back().tick == tick)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void CommandScheduler::CheckActive() const {
 	EXIT_IF(!Active());
 }
@@ -894,6 +934,10 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	GpuBreadcrumbs::MarkSubmission(m_graphics, m_command.Handle(), m_marker_slot, m_master.CurrentTick());
 	m_dynamic_state.Invalidate();
 	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::AfterBegin(*this);
+	if (m_deferred) {
+		m_begin_command_count = m_stream.CommandCount();
+		m_begin_host_copies   = m_host_copies != nullptr ? m_host_copies->Queued() : 0;
+	}
 	return m_command;
 }
 

@@ -188,11 +188,12 @@ public:
 	    uint64_t size, const std::function<void(uint8_t*, uint64_t)>& write);
 	[[nodiscard]] uint64_t StreamUpload(const void* data, uint64_t size, uint64_t alignment);
 	[[nodiscard]] vk::DeviceAddress TableUpload(const void* data, uint64_t size);
-	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
+	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds,
+	                uint64_t label_dependency_tick = 0);
 	[[nodiscard]] bool ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t source,
 	                                   uint64_t pattern);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
-	                bool src_gds);
+	                bool src_gds, uint64_t label_dependency_tick = 0);
 	void ScheduleCopyFeedback(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
@@ -226,6 +227,8 @@ public:
 		uint64_t value         = 0;
 	};
 	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size, bool write_backing = true);
+	[[nodiscard]] bool TryWriteGpuOrderedData(uint64_t address, const void* data, uint64_t size);
+	[[nodiscard]] bool HasPendingMirrorWork() const noexcept;
 	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size, GpuLabelToken* token = nullptr);
 	void               CompleteGpuLabel(const GpuLabelToken& token);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
@@ -764,6 +767,9 @@ private:
 			line = lines[h % AheadMirrorRequestCapacity];
 			head.store(h + 1, std::memory_order_release);
 			return true;
+		}
+		[[nodiscard]] bool HasPending() const noexcept {
+			return head.load(std::memory_order_relaxed) != tail.load(std::memory_order_acquire);
 		}
 	};
 	std::unique_ptr<AheadMirrorEntry[]> m_ahead_mirror_table = std::make_unique<AheadMirrorEntry[]>(AheadMirrorSlots);

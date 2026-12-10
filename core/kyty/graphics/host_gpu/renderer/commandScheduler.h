@@ -75,7 +75,8 @@ public:
 	                     uint64_t value, LabelProducer producer = LabelProducer::ReleaseMem,
 	                     bool gpu_ordered = false);
 	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
-	                     std::span<const uint32_t> words, LabelProducer producer);
+	                     std::span<const uint32_t> words, LabelProducer producer,
+	                     bool gpu_ordered = false);
 	struct PendingLabel {
 		uint64_t      tick;
 		uint64_t      value;
@@ -101,6 +102,7 @@ public:
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	[[nodiscard]] bool Recording() const noexcept { return !m_command.IsInvalid(); }
+	[[nodiscard]] bool HasWorkOnCurrentTick();
 	void                           CheckActive() const;
 	CommandBuffer& Current() {
 		EXIT_IF(m_command.IsInvalid());
@@ -118,10 +120,12 @@ public:
 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
 	[[nodiscard]] HostCopyQueue* HostCopies() noexcept { return m_host_copies.get(); }
 	void SetFrameTimer(FrameGpuTimer* timer) noexcept { m_frame_timer = timer; }
-	using SubmitHook = void (*)(void* userdata, CommandBuffer& command, SubmitInfo& submit);
-	void SetSubmitHook(SubmitHook hook, void* userdata) noexcept {
+	using SubmitHook     = void (*)(void* userdata, CommandBuffer& command, SubmitInfo& submit);
+	using SubmitWorkHook = bool (*)(void* userdata);
+	void SetSubmitHook(SubmitHook hook, void* userdata, SubmitWorkHook has_work = nullptr) noexcept {
 		m_submit_hook      = hook;
 		m_submit_hook_data = userdata;
+		m_submit_work_hook = has_work;
 	}
 
 private:
@@ -216,6 +220,8 @@ private:
 	std::atomic<uint64_t>        m_submitted_tick {0};
 	uint64_t                     m_label_barrier_tick = 0;
 	uint64_t                     m_label_barrier_position = 0;
+	uint64_t                     m_begin_command_count = 0;
+	uint64_t                     m_begin_host_copies = 0;
 	std::atomic<uint32_t>        m_pending_skips {0};
 	std::queue<PendingOperation> m_priority_operations KYTY_GUARDED_BY(m_operation_mutex);
 	Common::AnnotatedMutex       m_operation_mutex;
@@ -246,6 +252,7 @@ private:
 	std::unique_ptr<HostCopyQueue> m_host_copies;
 	SubmitHook                     m_submit_hook      = nullptr;
 	void*                          m_submit_hook_data = nullptr;
+	SubmitWorkHook                 m_submit_work_hook = nullptr;
 	FrameGpuTimer*                 m_frame_timer      = nullptr;
 #if defined(ANYPS5_KYTY)
 	Common::AnnotatedMutex      m_flip_mutex;
