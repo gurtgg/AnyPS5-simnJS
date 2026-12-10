@@ -390,8 +390,9 @@ private:
 	void                   EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction = false);
 	void                   ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction = false);
 	void                   RelieveGuestMirror();
-	uint64_t               GiveBackColdBlocks(uint64_t bytes, const char* reason);
-	uint64_t               GiveBackBlocks(uint64_t bytes, uint32_t older_than, const char* what, const char* reason);
+	uint64_t               GiveBackColdBlocks(uint64_t bytes, const char* reason, bool allow_host = false);
+	uint64_t               GiveBackBlocks(uint64_t bytes, uint32_t older_than, const char* what, const char* reason,
+	                                      bool allow_host = false);
 	void                   AdmitMirrorGrowth(uint64_t vaddr, uint64_t size);
 	void                   CheckMirrorRange(uint64_t vaddr, uint64_t size) noexcept;
 	void                   CheckMirrorCopies(std::span<const vk::BufferCopy> copies) noexcept;
@@ -722,9 +723,13 @@ private:
 	uint64_t                     m_guest_mirror_evictions = 0;
 	uint64_t                     m_mirror_given_back      = 0;
 	uint64_t                     m_mirror_given_up        = 0;
-	uint64_t                     m_admit_fresh_bytes      = 0;
-	int64_t                      m_last_relief_ns         = 0;
-	static constexpr int64_t     ReliefPeriodNs           = 5'000'000;
+	uint64_t                     m_admit_fresh_bytes         = 0;
+	int64_t                      m_last_admit_log_ns         = 0;
+	int64_t                      m_last_spoiled_log_ns       = 0;
+	int64_t                      m_last_relief_ns            = 0;
+	bool                         m_reclaim_exhausted         = false;
+	bool                         m_spoiled_reclaim_exhausted = false;
+	static constexpr int64_t     ReliefPeriodNs              = 5'000'000;
 	void                      MarkMirrorLinesWritten(uint64_t vaddr, uint64_t size, uint64_t tick);
 	void                      AddMirrorLine(uint64_t line);
 	void                      RecordMirrorCopies(CommandBuffer& command);

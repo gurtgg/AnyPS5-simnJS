@@ -5042,6 +5042,8 @@ void BufferCache::RunGarbageCollector() {
 	const auto stamp = m_mirror_pacer.StampAt(SteadyNs());
 	m_guest_mirror->Age(stamp);
 	m_mirror_pacer.Fold(stamp);
+	m_reclaim_exhausted         = false;
+	m_spoiled_reclaim_exhausted = false;
 	TickGuestMirror();
 	RelieveGuestMirror();
 	if (m_guest_mirror->Starved() == 0) EvictOldBlocks();
@@ -5060,18 +5062,28 @@ void BufferCache::RelieveGuestMirror() {
 		if (!spoiled.empty()) {
 			ForgetBlocks(spoiled);
 			m_mirror_given_up += bytes;
-			::Log::WriteToConsoleAndLog(fmt::format(
-			    "[kyty-mirror] {:.1f} MiB of requested blocks in {} ranges could not be backed by device memory (first 0x{:x}); "
-			    "the operations recorded meanwhile saw them unbound, they are uploaded again on their next request "
-			    "({:.1f} MiB so far)\n",
-			    static_cast<double>(bytes) / static_cast<double>(MiB), spoiled.size(), spoiled.front().first,
-			    static_cast<double>(m_mirror_given_up) / static_cast<double>(MiB)));
-			const auto reclaim = std::max<uint64_t>(bytes, GuestMirror::ChunkBytes * 2);
-			const auto cold    = GiveBackColdBlocks(reclaim, "spoiled blocks after device-memory exhaustion");
-			if (cold < reclaim) {
-				(void)GiveBackBlocks(reclaim - cold, m_mirror_pacer.Recent(),
-				                     "clean blocks unused since the frame before",
-				                     "spoiled blocks after device-memory exhaustion");
+			constexpr int64_t SpoiledLogIntervalNs = 2'000'000'000;
+			const auto        now                  = SteadyNs();
+			if (now - m_last_spoiled_log_ns >= SpoiledLogIntervalNs) {
+				m_last_spoiled_log_ns = now;
+				::Log::WriteToConsoleAndLog(fmt::format(
+				    "[kyty-mirror] {:.1f} MiB of requested blocks in {} ranges could not be backed by device memory (first 0x{:x}); "
+				    "the operations recorded meanwhile saw them unbound, they are uploaded again on their next request "
+				    "({:.1f} MiB so far)\n",
+				    static_cast<double>(bytes) / static_cast<double>(MiB), spoiled.size(), spoiled.front().first,
+				    static_cast<double>(m_mirror_given_up) / static_cast<double>(MiB)));
+			}
+			if (!m_spoiled_reclaim_exhausted) {
+				const auto reclaim = std::max<uint64_t>(bytes, GuestMirror::ChunkBytes * 2);
+				const auto cold    = GiveBackColdBlocks(reclaim, "spoiled blocks after device-memory exhaustion", true);
+				const auto given   = cold + (cold < reclaim
+				                                 ? GiveBackBlocks(reclaim - cold, m_mirror_pacer.Recent(),
+				                                                  "clean blocks unused since the frame before",
+				                                                  "spoiled blocks after device-memory exhaustion", true)
+				                                 : 0);
+				if (given == 0) {
+					m_spoiled_reclaim_exhausted = true;
+				}
 			}
 		}
 	}
@@ -5080,19 +5092,19 @@ void BufferCache::RelieveGuestMirror() {
 	const auto now = SteadyNs();
 	if (now - m_last_relief_ns < ReliefPeriodNs) return;
 	m_last_relief_ns = now;
-	const auto cold  = GiveBackColdBlocks(starved, "a bind waiting for device memory");
+	const auto cold  = GiveBackColdBlocks(starved, "a bind waiting for device memory", true);
 	if (cold < starved) {
 		(void)GiveBackBlocks(starved - cold, m_mirror_pacer.Recent(),
 		                     "clean blocks unused since the frame before",
-		                     "a bind waiting for device memory");
+		                     "a bind waiting for device memory", true);
 	}
 }
 
-uint64_t BufferCache::GiveBackColdBlocks(uint64_t bytes, const char* reason) {
-	return GiveBackBlocks(bytes, m_mirror_pacer.Cutoff(m_mirror_pacer.StampAt(SteadyNs())), "cold clean blocks", reason);
+uint64_t BufferCache::GiveBackColdBlocks(uint64_t bytes, const char* reason, bool allow_host) {
+	return GiveBackBlocks(bytes, m_mirror_pacer.Cutoff(m_mirror_pacer.StampAt(SteadyNs())), "cold clean blocks", reason, allow_host);
 }
 
-uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char* what, const char* reason) {
+uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char* what, const char* reason, bool allow_host) {
 	if (cutoff == 0 || bytes == 0) return 0;
 	if (m_tracks_bda_uses && !ProcessUseBuffer(true)) return 0;
 	GuestMirror::Runs victims;
@@ -5105,17 +5117,17 @@ uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char
 		std::lock_guard readback_lock(m_readback_state_mutex);
 		return !m_gpu_modified_ranges.Intersects(address, block);
 	};
-	m_guest_mirror->PickCold(bytes, cutoff, victims, [&](uint64_t address) {
-		return is_clean(address) && !IsRefaultedBlock(address, block, now);
-	});
+	m_guest_mirror->PickCold(
+	    bytes, cutoff, victims,
+	    [&](uint64_t address) { return is_clean(address) && !IsRefaultedBlock(address, block, now); }, allow_host);
 	if (m_tracks_bda_uses) m_guest_mirror->FilterAgeVictims(victims);
 	uint64_t given = 0;
 	for (const auto& [begin, end]: victims) given += end - begin;
 	if (given < bytes) {
 		GuestMirror::Runs fallback;
-		m_guest_mirror->PickCold(bytes - given, cutoff, fallback, [&](uint64_t address) {
-			return is_clean(address) && IsRefaultedBlock(address, block, now);
-		});
+		m_guest_mirror->PickCold(
+		    bytes - given, cutoff, fallback,
+		    [&](uint64_t address) { return is_clean(address) && IsRefaultedBlock(address, block, now); }, allow_host);
 		if (m_tracks_bda_uses) m_guest_mirror->FilterAgeVictims(fallback);
 		for (const auto& [begin, end]: fallback) {
 			given += end - begin;
@@ -5150,18 +5162,30 @@ void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
 	if (wanted <= ceiling) return;
 	const auto  over   = wanted - ceiling;
 	const char* reason = growth < GuestMirror::AdmitBytes ? "cumulative mirror growth" : "a large request";
-	const auto  cold   = GiveBackColdBlocks(over, reason);
-	const auto  given  = cold + (cold < over ? GiveBackBlocks(over - cold, m_mirror_pacer.Recent(),
-	                                                          "clean blocks unused since the frame before", reason)
-	                                         : 0);
-	::Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-mirror] a request of {:.1f} MiB at 0x{:x} would take device memory to {:.1f} MiB, over the {:.1f} MiB target "
-	    "({:.1f} MiB budget): {:.1f} MiB of cold blocks and {:.1f} MiB of blocks unused since the frame before given back "
-	    "first, {:.1f} MiB still over\n",
-	    static_cast<double>(growth) / static_cast<double>(MiB), vaddr, static_cast<double>(wanted) / static_cast<double>(MiB),
-	    static_cast<double>(ceiling) / static_cast<double>(MiB), static_cast<double>(local.budget) / static_cast<double>(MiB),
-	    static_cast<double>(cold) / static_cast<double>(MiB), static_cast<double>(given - cold) / static_cast<double>(MiB),
-	    static_cast<double>(over - std::min(over, given)) / static_cast<double>(MiB)));
+	uint64_t    cold   = 0;
+	uint64_t    given  = 0;
+	if (!m_reclaim_exhausted) {
+		cold  = GiveBackColdBlocks(over, reason, false);
+		given = cold + (cold < over ? GiveBackBlocks(over - cold, m_mirror_pacer.Recent(),
+		                                             "clean blocks unused since the frame before", reason, false)
+		                            : 0);
+		if (given == 0) {
+			m_reclaim_exhausted = true;
+		}
+	}
+	constexpr int64_t LogIntervalNs = 5'000'000'000;
+	const auto        now           = SteadyNs();
+	if (given != 0 || now - m_last_admit_log_ns >= LogIntervalNs) {
+		m_last_admit_log_ns = now;
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-mirror] a request of {:.1f} MiB at 0x{:x} would take device memory to {:.1f} MiB, over the {:.1f} MiB target "
+		    "({:.1f} MiB budget): {:.1f} MiB of cold blocks and {:.1f} MiB of blocks unused since the frame before given back "
+		    "first, {:.1f} MiB still over\n",
+		    static_cast<double>(growth) / static_cast<double>(MiB), vaddr, static_cast<double>(wanted) / static_cast<double>(MiB),
+		    static_cast<double>(ceiling) / static_cast<double>(MiB), static_cast<double>(local.budget) / static_cast<double>(MiB),
+		    static_cast<double>(cold) / static_cast<double>(MiB), static_cast<double>(given - cold) / static_cast<double>(MiB),
+		    static_cast<double>(over - std::min(over, given)) / static_cast<double>(MiB)));
+	}
 }
 
 void BufferCache::EvictOldBlocks() {

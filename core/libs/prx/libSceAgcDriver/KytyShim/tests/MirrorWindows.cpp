@@ -2809,13 +2809,26 @@ const char* CheckHeapLimit(GraphicContext& graphics) {
 	constexpr auto     Aged    = std::chrono::milliseconds(MirrorEviction::YoungMs + 300);
 	std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> heap_limits {};
 	heap_limits.fill(VK_WHOLE_SIZE);
-	const auto& memory_props = graphics.physical_device_memory_properties;
+	std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> spill_heap_limits {};
+	spill_heap_limits.fill(VK_WHOLE_SIZE);
+	const auto& memory_props   = graphics.physical_device_memory_properties;
 	bool        has_local_heap = false;
+	bool        has_host_heap  = false;
 	for (uint32_t heap = 0; heap < memory_props.memoryHeapCount; heap++) {
-		if ((memory_props.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) &&
-		    memory_props.memoryHeaps[heap].size >= GuestMirror::ChunkBytes) {
-			heap_limits[heap] = GuestMirror::ChunkBytes;
-			has_local_heap    = true;
+		if (memory_props.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+			if (!has_local_heap && memory_props.memoryHeaps[heap].size >= GuestMirror::ChunkBytes) {
+				heap_limits[heap] = GuestMirror::ChunkBytes;
+				has_local_heap    = true;
+			} else {
+				heap_limits[heap] = 0;
+			}
+		} else {
+			if (!has_host_heap && memory_props.memoryHeaps[heap].size >= GuestMirror::ChunkBytes) {
+				spill_heap_limits[heap] = GuestMirror::ChunkBytes;
+				has_host_heap           = true;
+			} else {
+				spill_heap_limits[heap] = 0;
+			}
 		}
 	}
 	if (!has_local_heap) {
@@ -2864,7 +2877,7 @@ const char* CheckHeapLimit(GraphicContext& graphics) {
 	if (vmaCreateAllocator(&allocator_info, &allocators.bounded) != VK_SUCCESS) {
 		return "could not create bounded test allocator";
 	}
-	allocator_info.pHeapSizeLimit = nullptr;
+	allocator_info.pHeapSizeLimit = spill_heap_limits.data();
 	if (vmaCreateAllocator(&allocator_info, &allocators.spill) != VK_SUCCESS) {
 		return "could not create spill test allocator";
 	}
@@ -2882,7 +2895,7 @@ const char* CheckHeapLimit(GraphicContext& graphics) {
 	graphics.spill_allocator = allocators.spill;
 	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
 
-	const auto bytes = GuestMirror::ChunkBytes + 2 * block;
+	const auto bytes = 2 * GuestMirror::ChunkBytes + 2 * block;
 	void*      guest = reinterpret_cast<void*>(Fixture);
 	if (sceKernelMapFlexibleMemory(&guest, bytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) {
 		return "could not map guest backing for heap limit check";
@@ -2924,18 +2937,67 @@ const char* CheckHeapLimit(GraphicContext& graphics) {
 		if (before.spilled_chunks != 0) return "first chunk spilled while under the heap limit";
 		if (before.starvations != 0) return "first chunk starved while under the heap limit";
 
-		const auto extra = Fixture + GuestMirror::ChunkBytes;
+		const auto host_base = Fixture + GuestMirror::ChunkBytes;
 		if (CanSpill(graphics, *mirror)) {
-			if (!request(extra, block)) return "extra block request did not use the mirror";
-			Finish(scheduler);
-			if (!Bound(*mirror, extra, block)) return "extra block was not bound via host spill";
+			MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 1 * GiB);
+			for (uint64_t offset = 0; offset < GuestMirror::ChunkBytes; offset += step) {
+				const auto size = std::min(step, GuestMirror::ChunkBytes - offset);
+				if (!request(host_base + offset, size)) return "host chunk 1 request did not use the mirror";
+				Finish(scheduler);
+			}
+			if (!Bound(*mirror, host_base, GuestMirror::ChunkBytes)) return "host chunk 1 was not bound via host spill";
+			const auto host_full = mirror->Totals();
+			if (host_full.spilled_chunks != 1) return "host chunk 1 past heap limit did not spill to host memory";
+			if (host_full.chunks != 2) return "host spill did not allocate a second chunk";
+			if (host_full.starvations != before.starvations) return "filling host chunk 1 starved unexpectedly";
+			if (!reads_back(host_base)) return "spilled block does not read its guest bytes";
+			if (!reads_back(host_base + GuestMirror::ChunkBytes - block)) return "last spilled block does not read its guest bytes";
+
+			age();
+			mirror->Use(Fixture, GuestMirror::ChunkBytes);
+			mirror->Use(host_base, block);
+
+			const auto        allow_all = [](uint64_t) { return true; };
+			GuestMirror::Runs victims;
+			mirror->PickCold(block, UINT32_MAX, victims, allow_all, false);
+			if (!victims.empty()) return "local-only PickCold returned host victims while local chunk was busy";
+			mirror->PickCold(block, UINT32_MAX, victims, allow_all, true);
+			if (victims.empty()) return "host-fallback PickCold failed to pick a cold clean host slot";
+			for (const auto& [begin, end]: victims) {
+				if (begin < host_base + block || end > host_base + GuestMirror::ChunkBytes) {
+					return "host-fallback PickCold picked outside the cold host chunk range";
+				}
+			}
+
+			const auto extra = Fixture + 2 * GuestMirror::ChunkBytes;
+			if (!request(extra, block)) return "starved spill block request did not use the mirror";
+			mirror->Flush();
+			for (int poll = 0; poll < 2'000 && mirror->Starved() == 0; poll++) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			if (mirror->Starved() == 0) return "allocation past full host chunk did not starve";
+			buffers.PaceGuestMirror();
+			mirror->WaitIdle();
 			const auto after = mirror->Totals();
-			if (after.spilled_chunks != 1) return "extra block past heap limit did not spill to host memory";
-			if (after.chunks != 2) return "host spill did not allocate a second chunk";
-			if (!reads_back(extra)) return "spilled block does not read its guest bytes";
+			if (after.starvations != host_full.starvations + 1) {
+				return "allocation past full host chunk was not counted as a starvation";
+			}
+			if (after.spoiled_blocks != host_full.spoiled_blocks) {
+				return "starved spill bind with cold clean host slots was left unbound";
+			}
+			if (after.early_unbinds == host_full.early_unbinds) {
+				return "cold clean host slots were not given back before the starved spill bind";
+			}
+			if (after.chunks != 2 || after.spilled_chunks != 1) {
+				return "starved spill bind did not reuse a freed slot in the existing host chunk";
+			}
+			if (!Bound(*mirror, Fixture, GuestMirror::ChunkBytes)) return "busy local chunk was evicted during host fallback";
+			if (!Bound(*mirror, host_base, block)) return "busy host block was evicted during host fallback";
+			if (!Bound(*mirror, extra, block)) return "starved spill block was not bound after reusing a host slot";
+			if (!reads_back(extra)) return "starved spill block does not read its guest bytes";
 		} else {
 			age();
-			if (!request(extra, block)) return "extra block request did not use the mirror";
+			if (!request(host_base, block)) return "extra block request did not use the mirror";
 			mirror->Flush();
 			for (int poll = 0; poll < 2'000 && mirror->Starved() == 0; poll++) {
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2950,8 +3012,8 @@ const char* CheckHeapLimit(GraphicContext& graphics) {
 			if (after.starvations != before.starvations + 1) return "allocation past heap limit was not counted as a starvation";
 			if (after.spoiled_blocks != before.spoiled_blocks) return "starved bind with clean cold blocks was left unbound";
 			if (after.early_unbinds == before.early_unbinds) return "cold blocks were not given back before the starved bind";
-			if (!Bound(*mirror, extra, block)) return "extra block was not bound after reclaiming cold blocks";
-			if (!reads_back(extra)) return "recovered block does not read its guest bytes";
+			if (!Bound(*mirror, host_base, block)) return "extra block was not bound after reclaiming cold blocks";
+			if (!reads_back(host_base)) return "recovered block does not read its guest bytes";
 		}
 		return nullptr;
 	};
