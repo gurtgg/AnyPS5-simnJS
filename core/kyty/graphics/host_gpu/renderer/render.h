@@ -69,6 +69,7 @@ struct PreparedVertexBuffers {
 class RenderContext;
 class CommandScheduler;
 struct RenderExecutorTestAccess;
+struct PipelineCacheTestAccess;
 struct IndirectThreadPass;
 class RayTracingCheck;
 class WaveSplitCheck;
@@ -260,6 +261,7 @@ public:
 	void DispatchIndirectThreads(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                             bool async_compute);
 	void ReportThin();
+	void InvalidatePipelines(std::span<const vk::Pipeline> retired, bool invalidate_graphics_pointers);
 	static void UpdateGraphicsDynamicStateValues(const CommandBuffer& buffer, DynamicState& dynamic_state,
 	                                             bool indexed_viewports, const RenderDepthInfo& depth,
 	                                             const RenderState& rendering);
@@ -1263,8 +1265,11 @@ private:
 	bool                       m_table_try_refused = false;
 	const char*                m_table_try_refused_why = nullptr;
 
+	void                 BindThinDrawForTest(vk::Pipeline pipeline, uint32_t* last_use);
+	[[nodiscard]] size_t ThinDrawEntryCountForTest() const noexcept;
 	friend class CommandProcessor;
 	friend struct RenderExecutorTestAccess;
+	friend struct PipelineCacheTestAccess;
 };
 
 [[nodiscard]] bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,

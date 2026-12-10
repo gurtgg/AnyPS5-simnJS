@@ -28,11 +28,13 @@ public:
 	[[nodiscard]] uint64_t          RuntimeTablePoolGeneration() const { return m_table_generation; }
 	[[nodiscard]] uint64_t          LayoutDescriptors(vk::DescriptorSetLayout layout);
 	void ReleasePersistent(vk::DescriptorSet set);
+	void ForgetLayout(vk::DescriptorSetLayout layout);
 	void TrimCompletedPools();
 	[[nodiscard]] uint64_t PendingOneShotSampledImagesUnderPressure();
 
 	static void RegisterLayout(vk::DescriptorSetLayout                         layout,
 	                           std::span<const vk::DescriptorSetLayoutBinding> bindings);
+	static void UnregisterLayout(vk::DescriptorSetLayout layout);
 	[[nodiscard]] static uint64_t LayoutSignature(vk::DescriptorSetLayout layout);
 
 	static constexpr uint32_t MaxSampledImages      = 262144;

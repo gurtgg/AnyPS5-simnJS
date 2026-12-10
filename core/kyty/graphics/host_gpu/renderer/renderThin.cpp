@@ -221,6 +221,70 @@ void RenderExecutor::ReportThin() {
 	thin.counters  = {};
 }
 
+void RenderExecutor::InvalidatePipelines(std::span<const vk::Pipeline> retired, bool invalidate_graphics_pointers) {
+	if (invalidate_graphics_pointers) {
+		m_prepared_graphics_pipeline = nullptr;
+		if (m_draw_templates != nullptr) {
+			m_draw_templates->Clear();
+		}
+		if (!m_commit_templates.empty()) {
+			std::vector<vk::DescriptorUpdateTemplate> retired_templates;
+			retired_templates.reserve(m_commit_templates.size());
+			for (const auto& [hash, update_template]: m_commit_templates) {
+				if (update_template) {
+					retired_templates.push_back(update_template);
+				}
+			}
+			m_commit_templates.clear();
+			if (!retired_templates.empty()) {
+				m_context.GetCommandScheduler().DeferHostOperation(
+				    [device = m_context.GetGraphics().device,
+				     retired_templates = std::move(retired_templates)]() mutable {
+					    for (const auto update_template: retired_templates) {
+						    device.destroyDescriptorUpdateTemplate(update_template, nullptr);
+					    }
+				    });
+			}
+		}
+	}
+	if (retired.empty() || !m_thin) {
+		return;
+	}
+	std::vector<VkPipeline> handles;
+	handles.reserve(retired.size());
+	for (const auto pipeline: retired) {
+		if (pipeline) {
+			handles.push_back(static_cast<VkPipeline>(pipeline));
+		}
+	}
+	if (handles.empty()) {
+		return;
+	}
+	std::ranges::sort(handles);
+	const auto is_retired = [&handles](vk::Pipeline pipeline) {
+		return pipeline && std::ranges::binary_search(handles, static_cast<VkPipeline>(pipeline));
+	};
+	auto& thin = *m_thin;
+	thin.table.EraseIf([&](const auto& entry) { return is_retired(entry.second.plan.pipeline); });
+	std::erase_if(thin.bound_table, [&](const auto& entry) { return is_retired(entry.second.pipeline); });
+	std::erase_if(thin.resolved_dispatch_table, [&](const auto& entry) { return is_retired(entry.second.pipeline); });
+	std::erase_if(thin.draw_table, [&](const auto& entry) { return is_retired(entry.second.pipeline); });
+	std::erase_if(thin.resolved_draw_table, [&](const auto& entry) { return is_retired(entry.second.pipeline); });
+}
+
+void RenderExecutor::BindThinDrawForTest(vk::Pipeline pipeline, uint32_t* last_use) {
+	auto&              thin = OwnThin();
+	Thin::BoundDrawKey key {};
+	BoundDrawEntry     entry {};
+	entry.pipeline = pipeline;
+	entry.last_use = last_use;
+	thin.draw_table.insert_or_assign(key, std::move(entry));
+}
+
+size_t RenderExecutor::ThinDrawEntryCountForTest() const noexcept {
+	return m_thin ? m_thin->draw_table.size() : 0u;
+}
+
 RenderExecutor::ThinOperation::ThinOperation(RenderExecutor& executor, Thin::OperationKind kind)
     : m_executor(executor), m_kind(kind) {
 	auto& thin   = executor.OwnThin();

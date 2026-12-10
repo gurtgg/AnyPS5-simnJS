@@ -518,18 +518,26 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 			const auto local = m_graphics.GetLocalMemoryUsage();
 			vram_pressure    = local.target != 0 && local.usage > local.target;
 		}
+		constexpr uint64_t PipelineTrimBytes = 300ull << 20u;
+		const bool         pipeline_pressure = m_graphics.DriverPipelineBytes() >= PipelineTrimBytes;
 		if (Clock::now() >= next_heap_check) {
 #if defined(__GLIBC__)
 			if (m_retention == PipelineRetention::ReleaseSaved) {
-				next_heap_check = Clock::now() + std::chrono::seconds(5);
-				if (vram_pressure) {
+				next_heap_check = Clock::now() + std::chrono::seconds(pipeline_pressure ? 2 : 5);
+				if (vram_pressure || pipeline_pressure) {
 					if (const auto released = ReleaseCachedReadyPipelines(); released != 0) {
 						PrecompileLog("[kyty-heap-trim] released {} prepared pipelines the title has not used yet; they "
 						              "are created again from the cache at first use",
 						              released);
 					}
 				}
-				if (m_libraries != nullptr) saved_release.libraries += m_libraries->ReleaseUnused(Clock::duration::zero());
+				if (m_libraries != nullptr) {
+					saved_release.libraries += m_libraries->ReleaseUnused(Clock::duration::zero(), false);
+					if (vram_pressure || pipeline_pressure) {
+						const auto idle = pipeline_pressure ? std::chrono::seconds(5) : std::chrono::seconds(15);
+						saved_release.libraries += m_libraries->ReleaseUnused(idle, false);
+					}
+				}
 				const auto trim_start = Clock::now();
 				const auto trim       = Common::TrimUnusedHeap();
 				saved_release.trim_time += Clock::now() - trim_start;
@@ -553,23 +561,28 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 			} else
 #endif
 			{
-				next_heap_check    = Clock::now() + std::chrono::seconds(5);
+				next_heap_check    = Clock::now() + std::chrono::seconds(pipeline_pressure ? 2 : 5);
 				bool host_pressure = false;
 #if defined(__GLIBC__)
 				const auto memory = Common::ReadSystemMemory();
 				host_pressure     = memory && memory->available < ManifestAdmission::Reserve(memory->total);
 #endif
-				if (host_pressure || vram_pressure) {
+				if (host_pressure || vram_pressure || pipeline_pressure) {
 					if (const auto released = ReleaseCachedReadyPipelines(); released != 0) {
 						PrecompileLog("[kyty-heap-trim] released {} prepared pipelines the title has not used yet; they "
 						              "are created again from the cache at first use",
 						              released);
 					}
 					if (m_libraries != nullptr) {
-						if (const auto released = m_libraries->ReleaseUnused(std::chrono::minutes(1)); released != 0) {
-							PrecompileLog("[kyty-heap-trim] released {} pipeline libraries built more than a minute ago "
-							              "and never linked; they come back from the driver cache at a draw",
-							              released);
+						const auto unlinked = m_libraries->ReleaseUnused(Clock::duration::zero(), false);
+						const auto idle     = pipeline_pressure ? std::chrono::seconds(5)
+						                      : vram_pressure   ? std::chrono::seconds(15)
+						                                        : std::chrono::minutes(1);
+						const auto released = unlinked + m_libraries->ReleaseUnused(idle, false);
+						if (released != 0) {
+							PrecompileLog("[kyty-heap-trim] released {} idle pipeline libraries (vram_pressure={}); "
+							              "they come back from the driver cache at a draw",
+							              released, (vram_pressure || pipeline_pressure) ? 1 : 0);
 						}
 					}
 #if defined(__GLIBC__)
@@ -582,7 +595,9 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 						}
 					}
 #endif
-					next_heap_check = Clock::now() + std::chrono::seconds(30);
+					if (!vram_pressure && !pipeline_pressure) {
+						next_heap_check = Clock::now() + std::chrono::seconds(30);
+					}
 				}
 			}
 		}

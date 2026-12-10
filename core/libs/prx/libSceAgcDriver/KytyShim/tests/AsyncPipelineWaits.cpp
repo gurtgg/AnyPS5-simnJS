@@ -353,6 +353,101 @@ struct PipelineCacheTestAccess {
 		(void)PipelineCache::SetExecuteUnlockedForTest(previous);
 		return result;
 	}
+	struct MemoryOverrideState {
+		bool     enabled        = false;
+		uint64_t budget         = 0;
+		uint64_t usage          = 0;
+		uint64_t pipeline_bytes = 0;
+	};
+	static MemoryOverrideState SetSimulatedPressure(GraphicContext& graphics, uint64_t budget, uint64_t usage,
+	                                                uint64_t pipeline_bytes) {
+		MemoryOverrideState prev {
+		    .enabled        = graphics.m_memory_override_enabled.load(std::memory_order_relaxed),
+		    .budget         = graphics.m_memory_budget_override.load(std::memory_order_relaxed),
+		    .usage          = graphics.m_memory_usage_override.load(std::memory_order_relaxed),
+		    .pipeline_bytes = graphics.driver_pipeline_bytes_override,
+		};
+		graphics.m_memory_override_enabled.store(true, std::memory_order_relaxed);
+		graphics.m_memory_budget_override.store(budget, std::memory_order_relaxed);
+		graphics.m_memory_usage_override.store(usage, std::memory_order_relaxed);
+		graphics.driver_pipeline_bytes_override = pipeline_bytes;
+		return prev;
+	}
+	static void RestoreSimulatedPressure(GraphicContext& graphics, const MemoryOverrideState& prev) {
+		graphics.m_memory_override_enabled.store(prev.enabled, std::memory_order_relaxed);
+		graphics.m_memory_budget_override.store(prev.budget, std::memory_order_relaxed);
+		graphics.m_memory_usage_override.store(prev.usage, std::memory_order_relaxed);
+		graphics.driver_pipeline_bytes_override = prev.pipeline_bytes;
+	}
+	static PipelineCache::Pipeline* InsertGraphicsPipeline(PipelineCache& cache, const GraphicsPipelineKey& key,
+	                                                       PipelineCache::Pipeline pipeline) {
+		return &cache.m_graphics_pipelines.insert_or_assign(key, std::move(pipeline)).first->second;
+	}
+	static bool HasGraphicsPipeline(const PipelineCache& cache, const GraphicsPipelineKey& key) {
+		return cache.m_graphics_pipelines.contains(key);
+	}
+	static bool HasReleasedGraphics(PipelineCache& cache, const GraphicsPipelineKey& key) {
+		std::lock_guard lock(cache.m_async_mutex);
+		return cache.m_released_graphics.contains(key);
+	}
+	static void ResetTrimTimers(PipelineCache& cache) {
+#if defined(ANYPS5_KYTY)
+		cache.m_last_pipeline_trim       = {};
+		cache.m_last_pipeline_evict      = {};
+		cache.m_last_pipeline_trim_frame = 0;
+		cache.m_avg_frame_ms             = 0;
+#else
+		(void)cache;
+#endif
+	}
+	static void BindAllGraphicsHolders(PipelineCache& cache, RenderExecutor& executor, const GraphicsPipelineKey& key,
+	                                   PipelineCache::Pipeline* pipeline, uint64_t template_key,
+	                                   vk::DescriptorUpdateTemplate commit_template) {
+		cache.m_last_graphics_key      = key;
+		cache.m_last_graphics_pipeline = pipeline;
+		executor.m_prepared_graphics_pipeline = pipeline;
+		if (executor.m_draw_templates == nullptr) {
+			executor.m_draw_templates = std::make_unique<DrawTemplateTable>();
+		}
+		auto& draw_template    = executor.m_draw_templates->Insert(template_key);
+		draw_template.pipeline = pipeline;
+		executor.BindThinDrawForTest(pipeline->pipeline, &pipeline->last_use);
+		if (commit_template) {
+			executor.m_commit_templates.insert_or_assign(template_key, commit_template);
+		}
+	}
+	struct HolderState {
+		bool last_graphics_cleared = false;
+		bool prepared_cleared      = false;
+		bool draw_template_cleared = false;
+		bool thin_draw_cleared     = false;
+		bool commit_cleared        = false;
+	};
+	static HolderState CheckHoldersCleared(const PipelineCache& cache, const RenderExecutor& executor,
+	                                       uint64_t template_key) {
+		return {
+		    .last_graphics_cleared = cache.m_last_graphics_pipeline == nullptr,
+		    .prepared_cleared      = executor.m_prepared_graphics_pipeline == nullptr,
+		    .draw_template_cleared = executor.m_draw_templates == nullptr ||
+		                             executor.m_draw_templates->Find(template_key) == nullptr,
+		    .thin_draw_cleared = executor.ThinDrawEntryCountForTest() == 0,
+		    .commit_cleared    = executor.m_commit_templates.empty(),
+		};
+	}
+	static PipelineCache::Pipeline* RestoreReleasedGraphics(PipelineCache& cache, const GraphicsPipelineKey& key,
+	                                                        const std::array<const ShaderModule*, 4>& stages) {
+		if (!cache.TakeReleasedGraphics(key)) return nullptr;
+		PipelineCache::Pipeline created;
+		if (!cache.CreateGraphicsPipelineNow(created, key, stages, PipelineCache::GraphicsProbe::CachedLibraries)) {
+			return nullptr;
+		}
+		created.stored           = true;
+		created.cache_restorable = true;
+		auto& ready              = cache.m_graphics_pipelines.try_emplace(key, created).first->second;
+		cache.m_last_graphics_key      = key;
+		cache.m_last_graphics_pipeline = &ready;
+		return &ready;
+	}
 };
 
 }
@@ -2122,6 +2217,150 @@ void DriverCacheHitOnGraphicsCreateIsRestored(GraphicContext& graphics) {
 	      "recorded shader library defects did not match the number of full driver creates");
 }
 
+void CheckPipelineLruEviction() {
+	KytyShimTests::TestVulkanDevice gpu;
+	if (const auto* unavailable = gpu.Initialize(false, true)) {
+		Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, unavailable);
+		return;
+	}
+	Require(gpu.graphics.CreateAllocator(), "could not create the Vulkan allocator");
+	auto& graphics = gpu.graphics;
+	if (!graphics.pipeline_cache_lookup_enabled) return;
+	struct RestoreContextFlags {
+		GraphicContext& graphics;
+		bool            binary_enabled;
+		bool            library_enabled;
+		~RestoreContextFlags() {
+			graphics.compute_pipeline_binaries = binary_enabled;
+			graphics.pipeline_library_enabled  = library_enabled;
+		}
+	} restore_flags {graphics, graphics.compute_pipeline_binaries, graphics.pipeline_library_enabled};
+	graphics.compute_pipeline_binaries = false;
+	graphics.pipeline_library_enabled  = false;
+
+	struct RestoreCreate {
+		const PFN_vkCreateGraphicsPipelines create;
+		const PFN_vkCreateGraphicsPipelines prev_global;
+		RestoreCreate()
+		    : create(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines),
+		      prev_global(g_create_graphics_pipelines) {
+			g_create_graphics_pipelines = create;
+		}
+		~RestoreCreate() {
+			VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = create;
+			g_create_graphics_pipelines                             = prev_global;
+		}
+	} restore_create;
+	g_startup_gate.Reset();
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = StartupGatedCreateGraphicsPipelines;
+
+	vk::DescriptorSetLayoutBinding temp_binding {};
+	temp_binding.binding         = 0;
+	temp_binding.descriptorType  = vk::DescriptorType::eUniformBuffer;
+	temp_binding.descriptorCount = 1;
+	temp_binding.stageFlags      = vk::ShaderStageFlagBits::eVertex;
+	vk::DescriptorSetLayoutCreateInfo temp_layout_info {};
+	temp_layout_info.bindingCount = 1;
+	temp_layout_info.pBindings    = &temp_binding;
+	vk::DescriptorSetLayout temp_layout = nullptr;
+	Require(graphics.device.createDescriptorSetLayout(&temp_layout_info, nullptr, &temp_layout) == vk::Result::eSuccess,
+	        "could not create temporary descriptor set layout for commit template");
+	struct TempLayoutGuard {
+		vk::Device              device;
+		vk::DescriptorSetLayout layout;
+		~TempLayoutGuard() {
+			if (layout) device.destroyDescriptorSetLayout(layout, nullptr);
+		}
+	} temp_layout_guard {graphics.device, temp_layout};
+
+	const GraphicsModules draw_a(graphics);
+	RenderContext         render(graphics, {});
+	auto&                 cache     = render.GetPipelineCache();
+	auto&                 executor  = render.GetRenderExecutor();
+	auto&                 scheduler = render.GetCommandScheduler();
+	Require(Access::UseDriverCache(cache), "could not create driver cache for pipeline LRU eviction test");
+
+	const auto&             key_a = draw_a.key;
+	PipelineCache::Pipeline pipe_a;
+	Require(Access::CompileGraphics(cache, pipe_a, key_a, draw_a.stages),
+	        "could not compile restorable graphics pipeline A");
+	Check(pipe_a.pipeline != nullptr, "graphics pipeline A handle is null");
+	Check(pipe_a.cache_restorable, "driver-cached graphics pipeline A was not marked cache_restorable");
+	pipe_a.stored = true;
+	auto* ptr_a   = Access::InsertGraphicsPipeline(cache, key_a, pipe_a);
+
+	GraphicsPipelineKey key_b    = key_a;
+	key_b.static_params.topology = vk::PrimitiveTopology::eLineList;
+	PipelineCache::Pipeline pipe_b;
+	CreateGraphicsPipelineLayout(graphics, pipe_b, key_b, draw_a.stages);
+	Require(CreateGraphicsPipelineWhole(graphics, pipe_b, key_b, draw_a.stages, nullptr, {}, pipe_b.pipeline) ==
+	                vk::Result::eSuccess &&
+	            pipe_b.pipeline != nullptr,
+	        "could not compile non-restorable graphics pipeline B");
+	pipe_b.stored           = false;
+	pipe_b.cache_restorable = false;
+	auto* ptr_b             = Access::InsertGraphicsPipeline(cache, key_b, pipe_b);
+
+	vk::DescriptorUpdateTemplateEntry template_entry {};
+	template_entry.dstBinding      = 0;
+	template_entry.dstArrayElement = 0;
+	template_entry.descriptorCount = 1;
+	template_entry.descriptorType  = vk::DescriptorType::eUniformBuffer;
+	template_entry.offset          = 0;
+	template_entry.stride          = sizeof(vk::DescriptorBufferInfo);
+	vk::DescriptorUpdateTemplateCreateInfo template_info {};
+	template_info.descriptorUpdateEntryCount = 1;
+	template_info.pDescriptorUpdateEntries   = &template_entry;
+	template_info.templateType               = vk::DescriptorUpdateTemplateType::eDescriptorSet;
+	template_info.descriptorSetLayout        = temp_layout;
+	vk::DescriptorUpdateTemplate commit_template = nullptr;
+	Require(graphics.device.createDescriptorUpdateTemplate(&template_info, nullptr, &commit_template) ==
+	            vk::Result::eSuccess,
+	        "could not create commit descriptor update template");
+
+	constexpr uint64_t TemplateKey = 0x1018ull;
+	Access::BindAllGraphicsHolders(cache, executor, key_a, ptr_a, TemplateKey, commit_template);
+
+	while (PipelineCache::UseClock() <= 4u) {
+		std::this_thread::sleep_for(50ms);
+	}
+	ptr_a->last_use   = 1u;
+	ptr_a->created_at = 1u;
+	ptr_b->last_use   = 1u;
+	ptr_b->created_at = 1u;
+	Access::ResetTrimTimers(cache);
+
+	const auto prev_pressure = Access::SetSimulatedPressure(graphics, 6ull << 30u, 5ull << 30u, 420ull << 20u);
+	struct RestorePressureGuard {
+		GraphicContext&             graphics;
+		Access::MemoryOverrideState prev;
+		~RestorePressureGuard() { Access::RestoreSimulatedPressure(graphics, prev); }
+	} pressure_guard {graphics, prev_pressure};
+
+	render.RunGarbageCollector();
+
+	Check(!Access::HasGraphicsPipeline(cache, key_a), "restorable idle graphics pipeline A was not evicted");
+	Check(Access::HasReleasedGraphics(cache, key_a), "evicted graphics pipeline A was not recorded in m_released_graphics");
+	Check(Access::HasGraphicsPipeline(cache, key_b), "non-restorable graphics pipeline B was evicted");
+
+	const auto holders = Access::CheckHoldersCleared(cache, executor, TemplateKey);
+	Check(holders.last_graphics_cleared, "m_last_graphics_pipeline was not cleared on eviction");
+	Check(holders.prepared_cleared, "m_prepared_graphics_pipeline was not cleared on eviction");
+	Check(holders.draw_template_cleared, "m_draw_templates was not cleared on eviction");
+	Check(holders.thin_draw_cleared, "m_thin.draw_table was not cleared on eviction");
+	Check(holders.commit_cleared, "m_commit_templates was not cleared on eviction");
+
+	scheduler.Flush();
+	scheduler.Wait(scheduler.CurrentTick());
+
+	const uint64_t compiles_before = DriverPipelineCompileCount();
+	auto*          recreated       = Access::RestoreReleasedGraphics(cache, key_a, draw_a.stages);
+	Check(recreated != nullptr && recreated->pipeline != nullptr,
+	      "evicted graphics pipeline A was not restored on next use");
+	Check(DriverPipelineCompileCount() == compiles_before,
+	      "restoring evicted graphics pipeline A triggered a driver compile");
+}
+
 struct GatedImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
 	std::binary_semaphore entered {0};
 	std::binary_semaphore gate {0};
@@ -3046,6 +3285,7 @@ extern "C" int RunKytyAsyncPipelineWaitsTest() {
 			}
 			if (Run(device.graphics) != 0) return 1;
 		}
+		CheckPipelineLruEviction();
 		if (g_failures != 0) return 1;
 		std::printf("%s: ok\n", Name);
 		return 0;

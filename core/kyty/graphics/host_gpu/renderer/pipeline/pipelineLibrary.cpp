@@ -109,6 +109,7 @@ struct PipelineLibraries::Library {
 	bool                                  kept         = false;
 	bool                                  linked       = false;
 	std::chrono::steady_clock::time_point built {};
+	std::chrono::steady_clock::time_point last_used {};
 	BuiltGraphicsPipelineLibrary          result;
 };
 
@@ -159,6 +160,13 @@ void PipelineLibraries::RequestStop() {
 	{
 		std::lock_guard lock(m_optimized_mutex);
 		m_optimized_stopping = true;
+		for (const auto& job: m_optimized_jobs) {
+			if (const auto it = m_optimized_in_flight.find(job.key); it != m_optimized_in_flight.end()) {
+				if (--it->second == 0) {
+					m_optimized_in_flight.erase(it);
+				}
+			}
+		}
 		m_optimized_jobs.clear();
 		for (auto& thread: m_optimized_workers) {
 			thread.request_stop();
@@ -371,6 +379,7 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 		std::lock_guard lock(m_mutex);
 		library->result    = built;
 		library->built     = std::chrono::steady_clock::now();
+		library->last_used = library->built;
 		library->state     = built.pipeline ? Library::State::Ready : Library::State::Failed;
 		library->restoring = false;
 	}
@@ -564,10 +573,12 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 	}
 	m_linked.fetch_add(1, std::memory_order_relaxed);
 	{
+		const auto      linked_at = std::chrono::steady_clock::now();
 		std::lock_guard lock(m_mutex);
 		for (auto* library: {vertex_input.get(), fragment_output.get(), fragment_shader.get(), pre_rasterization.get()}) {
 			if (library != nullptr) {
-				library->linked = true;
+				library->linked    = true;
+				library->last_used = linked_at;
 			}
 		}
 	}
@@ -703,16 +714,22 @@ bool PipelineLibraries::StageOnDisk(const GraphicsPipelineKey& key, const Stages
 	return true;
 }
 
-size_t PipelineLibraries::ReleaseUnused(std::chrono::steady_clock::duration unused) {
-	const auto                                now = std::chrono::steady_clock::now();
+size_t PipelineLibraries::ReleaseUnused(std::chrono::steady_clock::duration unused, bool include_linked) {
+	const auto                                now              = std::chrono::steady_clock::now();
+	const bool                                linked_evictable = include_linked && Restorable();
 	std::vector<BuiltGraphicsPipelineLibrary> released;
 	{
 		std::lock_guard lock(m_mutex);
 		for (auto& part: m_parts) {
 			std::erase_if(part, [&](const auto& entry) {
 				const auto& library = entry.second;
-				if (library->state != Library::State::Ready || library->linked || library.use_count() != 1 ||
-				    now - library->built < unused) {
+				if (library->state != Library::State::Ready || (library->linked && !linked_evictable) ||
+				    library.use_count() != 1) {
+					return false;
+				}
+				const auto last =
+				    library->last_used != std::chrono::steady_clock::time_point {} ? library->last_used : library->built;
+				if (now - last < unused) {
 					return false;
 				}
 				released.push_back(library->result);
@@ -731,9 +748,24 @@ size_t PipelineLibraries::ReleaseUnused(std::chrono::steady_clock::duration unus
 	return released.size();
 }
 
+bool PipelineLibraries::HasPendingOptimized(const GraphicsPipelineKey& key) {
+	std::lock_guard lock(m_optimized_mutex);
+	return m_optimized_in_flight.contains(key);
+}
+
 void PipelineLibraries::Prepare(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
 	if (!Eligible(stages)) {
 		return;
+	}
+	constexpr uint64_t AheadPipelineByteCap = 280ull << 20u;
+	if (m_graphics.DriverPipelineBytes() >= AheadPipelineByteCap) {
+		return;
+	}
+	if (m_graphics.CanReportMemoryUsage()) {
+		const auto local = m_graphics.GetLocalMemoryUsage();
+		if (local.target != 0 && local.usage > local.target) {
+			return;
+		}
 	}
 	const auto layouts = Layouts(stages, native);
 	if (!layouts.Valid() || SpeculationCovered(key, stages, native, layouts)) {
@@ -762,6 +794,16 @@ void PipelineLibraries::PrepareNow(const GraphicsPipelineKey& key, const Stages&
 	if (!Eligible(stages)) {
 		return;
 	}
+	constexpr uint64_t AheadPipelineByteCap = 280ull << 20u;
+	if (m_graphics.DriverPipelineBytes() >= AheadPipelineByteCap) {
+		return;
+	}
+	if (m_graphics.CanReportMemoryUsage()) {
+		const auto local = m_graphics.GetLocalMemoryUsage();
+		if (local.target != 0 && local.usage > local.target) {
+			return;
+		}
+	}
 	const auto layouts = Layouts(stages, native);
 	if (!layouts.Valid() || SpeculationCovered(key, stages, native, layouts)) {
 		return;
@@ -784,6 +826,7 @@ void PipelineLibraries::QueueOptimized(const PipelineCache::Pipeline& linked, co
 		if (m_optimized_stopping) {
 			return;
 		}
+		m_optimized_in_flight[key]++;
 		m_optimized_jobs.push_back(
 		    {.key = key, .stages = stages, .native = linked.native_bindings, .layout = linked.pipeline_layout});
 	}
@@ -815,6 +858,18 @@ void PipelineLibraries::OptimizedWorker(const std::stop_token& stop) {
 			job = m_optimized_jobs.front();
 			m_optimized_jobs.pop_front();
 		}
+		struct InFlightGuard {
+			PipelineLibraries&         owner;
+			const GraphicsPipelineKey& key;
+			~InFlightGuard() {
+				std::lock_guard lock(owner.m_optimized_mutex);
+				if (const auto it = owner.m_optimized_in_flight.find(key); it != owner.m_optimized_in_flight.end()) {
+					if (--it->second == 0) {
+						owner.m_optimized_in_flight.erase(it);
+					}
+				}
+			}
+		} in_flight_guard {*this, job.key};
 		size_t words = 0;
 		for (const auto* stage: job.stages) {
 			if (stage != nullptr) words += stage->spirv_words;
@@ -826,17 +881,24 @@ void PipelineLibraries::OptimizedWorker(const std::stop_token& stop) {
 		layout.pipeline_layout = job.layout;
 		vk::Pipeline handle    = nullptr;
 		const auto   started   = std::chrono::steady_clock::now();
+		bool         restored  = false;
 		const auto   result    = CreateGraphicsPipelineWhole(m_graphics, layout, job.key, job.stages, m_cache.m_driver_cache,
-		                                                     {}, handle);
+		                                                     {}, handle, &restored);
 		if (result != vk::Result::eSuccess || !handle) {
 			continue;
 		}
+		const bool binary_saved   = ConsumePipelineBinarySaved();
+		const bool driver_written = ConsumeDriverCacheWritten();
+		const bool restorable     = restored || binary_saved ||
+		                        (driver_written && m_cache.m_driver_cache != nullptr &&
+		                         m_graphics.pipeline_cache_lookup_enabled);
 		m_optimized_ns.fetch_add(Elapsed(started), std::memory_order_relaxed);
 		m_optimized_built.fetch_add(1, std::memory_order_relaxed);
 		m_cache.NoteCreatedPipeline(started);
 		{
 			std::lock_guard lock(m_optimized_mutex);
-			m_optimized.push_back({.key = job.key, .native = job.native, .pipeline = handle});
+			m_optimized.push_back(
+			    {.key = job.key, .native = job.native, .cache_restorable = restorable, .pipeline = handle});
 		}
 		m_optimized_ready.fetch_add(1, std::memory_order_release);
 	}

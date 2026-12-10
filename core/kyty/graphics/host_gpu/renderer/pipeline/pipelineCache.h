@@ -494,8 +494,9 @@ class PipelineLibraries;
 
 struct OptimizedGraphicsPipeline {
 	GraphicsPipelineKey key {};
-	bool                native   = false;
-	vk::Pipeline        pipeline = nullptr;
+	bool                native           = false;
+	bool                cache_restorable = false;
+	vk::Pipeline        pipeline         = nullptr;
 };
 
 [[nodiscard]] PipelineStaticParameters LibraryStaticParameters(const HW::Context&    context,
@@ -668,8 +669,10 @@ public:
 		bool                    uses_runtime_tables   = false;
 		bool                    uses_ray_query        = false;
 		bool                    stored                = false;
+		bool                    cache_restorable      = false;
 		bool                    use_noted             = false;
 		uint32_t                last_use              = 0;
+		uint32_t                created_at            = 0;
 		bool                    native_bindings       = false;
 		bool                    linked_dispatch_noted = false;
 		ManifestFloatModes      float_modes {};
@@ -718,6 +721,7 @@ public:
 	void SetRenderContext(RenderContext* context) { m_render.store(context, std::memory_order_release); }
 	[[nodiscard]] static uint32_t UseClock();
 	void LogPipelineUse();
+	void TrimIdlePipelinesUnderPressure(uint64_t frame_number);
 	enum class AsyncDraw : uint8_t {
 		Off,
 		WritesMemory,
@@ -932,9 +936,16 @@ private:
 		Pipeline    pipeline;
 		const char* route                = nullptr;
 		bool        driver_cache_written = true;
+		bool        cache_restorable     = false;
 	};
 	ForegroundCompile<ForegroundPipeline> m_foreground_compile;
 	std::chrono::steady_clock::time_point m_use_logged {};
+#if defined(ANYPS5_KYTY)
+	std::chrono::steady_clock::time_point m_last_pipeline_trim {};
+	std::chrono::steady_clock::time_point m_last_pipeline_evict {};
+	uint64_t                              m_last_pipeline_trim_frame = 0;
+	uint64_t                              m_avg_frame_ms             = 0;
+#endif
 	std::optional<std::stop_callback<std::function<void()>>> m_cancel_on_stop;
 	bool m_compile_workers_stopped = false;
 	bool CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
@@ -1528,6 +1539,13 @@ bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipe
 #endif
 bool ConsumeDriverCacheWritten() noexcept;
 void NoteDriverCacheWritten(bool written) noexcept;
+bool ConsumePipelineBinarySaved() noexcept;
+void NotePipelineBinarySaved(bool saved) noexcept;
+#if defined(ANYPS5_KYTY)
+[[nodiscard]] uint64_t DriverPipelineCompileCount() noexcept;
+#else
+[[nodiscard]] inline uint64_t DriverPipelineCompileCount() noexcept { return 0; }
+#endif
 struct DriverCreations {
 	uint32_t running = 0;
 	uint32_t slow    = 0;

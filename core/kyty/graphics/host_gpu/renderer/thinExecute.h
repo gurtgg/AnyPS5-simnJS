@@ -295,6 +295,10 @@ public:
 	[[nodiscard]] const DispatchEntry* Find(const DispatchKey& key, uint64_t frame) const;
 	void                               Learn(const DispatchKey& key, const DispatchEntry& entry);
 	void                               Clear() { m_entries.clear(); }
+	template <typename Predicate>
+	void                               EraseIf(Predicate&& predicate) {
+		std::erase_if(m_entries, predicate);
+	}
 	[[nodiscard]] size_t               Size() const { return m_entries.size(); }
 
 private:

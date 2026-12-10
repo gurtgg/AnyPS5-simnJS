@@ -153,7 +153,8 @@ public:
 	[[nodiscard]] bool PrepareRecorded(const GraphicsPipelineKey& key, const Stages& stages, bool compile);
 	[[nodiscard]] bool PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile);
 	[[nodiscard]] bool StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native);
-	size_t             ReleaseUnused(std::chrono::steady_clock::duration unused);
+	size_t             ReleaseUnused(std::chrono::steady_clock::duration unused, bool include_linked = false);
+	[[nodiscard]] bool HasPendingOptimized(const GraphicsPipelineKey& key);
 	void QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,
 	                    const Stages& stages);
 	[[nodiscard]] uint64_t OptimizedReady() const {
@@ -226,6 +227,7 @@ private:
 	std::condition_variable   m_optimized_available;
 	std::condition_variable   m_optimized_done;
 	std::deque<OptimizedJob>  m_optimized_jobs;
+	std::unordered_map<GraphicsPipelineKey, uint32_t, PipelineCache::GraphicsPipelineKeyHash> m_optimized_in_flight;
 	std::vector<Optimized>    m_optimized;
 	bool                      m_optimized_stopping = false;
 	size_t                    m_optimized_active = 0;

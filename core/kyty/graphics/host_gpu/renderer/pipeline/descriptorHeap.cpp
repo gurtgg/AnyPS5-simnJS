@@ -117,6 +117,15 @@ void DescriptorHeap::RegisterLayout(vk::DescriptorSetLayout                     
 	g_layout_signatures[layout] = signature | 1u;
 }
 
+void DescriptorHeap::UnregisterLayout(vk::DescriptorSetLayout layout) {
+	if (!layout) {
+		return;
+	}
+	std::lock_guard lock(g_layout_mutex);
+	g_layout_sizes.erase(layout);
+	g_layout_signatures.erase(layout);
+}
+
 uint64_t DescriptorHeap::LayoutSignature(vk::DescriptorSetLayout layout) {
 	std::lock_guard lock(g_layout_mutex);
 	const auto      found = g_layout_signatures.find(layout);
@@ -455,6 +464,14 @@ void DescriptorHeap::ReleasePersistent(vk::DescriptorSet set) {
 		MemoryTelemetry::Destroy(m_graphics.device, pool->second);
 		m_persistent_pools.erase(pool);
 	}
+}
+
+void DescriptorHeap::ForgetLayout(vk::DescriptorSetLayout layout) {
+	if (!layout) {
+		return;
+	}
+	m_sets.erase(layout);
+	m_layout_sizes.erase(layout);
 }
 
 void DescriptorHeap::TrimCompletedPools() {
