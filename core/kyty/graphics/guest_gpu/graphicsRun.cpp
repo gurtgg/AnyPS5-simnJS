@@ -1654,17 +1654,28 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 			probe->counted_shader = true;
 			Common::FrameProfile::Count(Counter::CpWaitShaderBytes);
 		}
-		const auto cpu_epoch     = buffers.CpuModificationEpoch(address, bytes);
 		const auto backing_epoch = LibKernel::Memory::BackingEpoch();
-		const bool unchanged     = probe->compare_valid &&
+		const auto region_register_epoch = [&] {
+			uint64_t sum = buffers.RegionRegistrationEpoch(address);
+			if (bytes > 1 &&
+			    (address + bytes - 1) / TRACKER_REGION_SIZE != address / TRACKER_REGION_SIZE) {
+				sum += buffers.RegionRegistrationEpoch(address + bytes - 1);
+			}
+			return sum;
+		};
+		const bool cpu_clean      = !buffers.IsRegionCpuDirty(address, bytes);
+		const auto cpu_epoch      = buffers.RangeCpuModificationEpoch(address, bytes);
+		const auto register_epoch = region_register_epoch();
+		const bool unchanged      = probe->compare_valid &&
 		    probe->compare_cpu_epoch != 0 &&
+		    cpu_clean &&
 		    cpu_epoch == probe->compare_cpu_epoch &&
 		    backing_epoch == probe->compare_backing_epoch &&
 		    buffers.DeviceAddressWriteEpoch() == probe->compare_bda_epoch &&
-		    buffers.RegistrationEpoch() == probe->compare_register_epoch &&
-		    !buffers.IsRegionCpuDirty(address, bytes) &&
+		    register_epoch == probe->compare_register_epoch &&
 		    buffers.GpuUnwrittenSince(probe->compare_gpu_write_gen, address, bytes);
 		if (unchanged) {
+			probe->compare_gpu_write_gen = buffers.GpuWriteGeneration();
 			if (wait) {
 				probe->host_retry = std::chrono::steady_clock::now() +
 				                    std::chrono::microseconds(ExternalLabelPollUs);
@@ -1680,10 +1691,10 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 		buffers.CompareWaitLabel(address, bytes, reference, mask, function, *m_wait_output);
 		probe->compare_gpu_write_gen  = buffers.GpuWriteGeneration();
 		probe->compare_bda_epoch      = buffers.DeviceAddressWriteEpoch();
-		probe->compare_cpu_epoch      = buffers.CpuModificationEpoch(address, bytes);
-		probe->compare_register_epoch = buffers.RegistrationEpoch();
+		probe->compare_cpu_epoch      = buffers.RangeCpuModificationEpoch(address, bytes);
+		probe->compare_register_epoch = region_register_epoch();
 		probe->compare_backing_epoch  = LibKernel::Memory::BackingEpoch();
-		probe->compare_valid          = true;
+		probe->compare_valid          = probe->compare_cpu_epoch != 0 && !buffers.IsRegionCpuDirty(address, bytes);
 		probe->flushed                = true;
 		probe->flushed_sample         = true;
 		scheduler.DeferHostOperation([output = m_wait_output, probe, notifier] {

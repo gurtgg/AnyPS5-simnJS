@@ -288,6 +288,15 @@ public:
 		trace.Result(result);
 		return result;
 	}
+	[[nodiscard]] uint64_t RangeCpuModificationEpoch(uint64_t vaddr, uint64_t size) const {
+		if (size == 0 || !GuestRange {vaddr, size}.Valid() ||
+		    vaddr / TRACKER_REGION_SIZE != (vaddr + size - 1) / TRACKER_REGION_SIZE)
+		{
+			return 0;
+		}
+		const auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+		return manager == nullptr ? 0 : manager->RangeCpuModificationEpoch(vaddr % TRACKER_REGION_SIZE, size);
+	}
 	[[nodiscard]] bool DeferredProtectionPending(uint64_t vaddr) const {
 		TrackerTrace::Call trace(TrackerTrace::Op::DeferredProtectionPending, vaddr);
 		if (!GuestRange {vaddr, 1}.Valid()) {
@@ -764,6 +773,8 @@ private:
 
 	static void    ValidateRange(uint64_t vaddr, uint64_t size);
 	RegionManager* GetOrCreateRegion(uint64_t index);
+
+	friend struct BufferCacheTestAccess;
 
 	std::atomic<bool> m_kept_pages {false};
 	CommandBlocks     m_command_blocks;

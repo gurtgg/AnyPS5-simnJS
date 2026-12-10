@@ -43,6 +43,31 @@ struct BufferCacheTestAccess {
 	static void DiscardGpuWrites(BufferCache& cache, uint64_t address, uint64_t size) {
 		cache.DiscardGpuWrites(address, size);
 	}
+	static void EvictBlock(BufferCache& cache, uint64_t address) {
+		const uint64_t begin = Common::AlignDown(address, BufferCache::MIRROR_BLOCK_SIZE);
+		const uint64_t end   = begin + BufferCache::MIRROR_BLOCK_SIZE;
+		cache.EvictBlocks({{begin, end}});
+		cache.m_guest_mirror->WaitIdle();
+	}
+	static uint64_t HostWriteEpoch(const BufferCache& cache, uint64_t address) {
+		if (!GuestRange {address, 1}.Valid()) return 0;
+		const auto* manager =
+		    cache.m_memory_tracker.m_regions[address / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+		return manager == nullptr ? 0 : manager->m_host_write_epoch.load(std::memory_order_acquire);
+	}
+	static bool CompleteDeferredProtectionWindow(BufferCache& cache, uint64_t address, uint64_t size) {
+		if (size == 0 || !GuestRange {address, size}.Valid() ||
+		    address / TRACKER_REGION_SIZE != (address + size - 1) / TRACKER_REGION_SIZE)
+		{
+			return false;
+		}
+		auto* manager = cache.m_memory_tracker.GetOrCreateRegion(address / TRACKER_REGION_SIZE);
+		manager->BeginDeferredProtection();
+		const bool saw_pending =
+		    cache.DeferredProtectionPending(address) && cache.RangeCpuModificationEpoch(address, size) == 0;
+		manager->ApplyDeferredProtection(address, size);
+		return saw_pending && !cache.DeferredProtectionPending(address);
+	}
 	static bool StartReadbackQueueRead(BufferCache& cache, uint64_t vaddr, uint64_t size,
 	                                   uint64_t pages_begin, uint64_t pages_end, ReadbackQueueRead& read) {
 		return cache.StartReadbackQueueRead(vaddr, size, pages_begin, pages_end, read, false);
@@ -719,6 +744,306 @@ int RunProbe(const char* name, const char* (*probe)(GraphicContext&)) {
 	}
 }
 
+const char* ProbeNarrowCompareWaitEpochs(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	constexpr uint64_t Block = BufferCache::MIRROR_BLOCK_SIZE;
+	constexpr uint64_t RegionSize = 0x400000;
+	constexpr uint64_t Mapped = 3 * RegionSize;
+	constexpr int CpuReadWrite = 0x03;
+	constexpr uint32_t InitialVal = 0x11111111u;
+	constexpr uint32_t TargetVal = 0x22222222u;
+	constexpr uint32_t UnrelatedVal = 0x33333333u;
+	constexpr uint32_t Done1 = 0xCAFE1001u;
+	constexpr uint32_t Done2 = 0xCAFE1002u;
+	constexpr uint32_t Done3 = 0xCAFE1003u;
+	constexpr uint32_t MemEqual = 0x13;
+
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, Mapped, CpuReadWrite, 0) == 0 && guest != nullptr,
+	        "could not map guest memory for narrow compare-wait epoch test");
+	std::memset(guest, 0, Mapped);
+	const auto raw = reinterpret_cast<uint64_t>(guest);
+	const auto region0 = (raw + RegionSize - 1u) & ~(RegionSize - 1u);
+	const auto region1 = region0 + RegionSize;
+	const auto label1 = region0 + Block + 4;
+	const auto label2 = region0 + 2 * Block + 4;
+	const auto same_region_cpu_peer = region0 + 3 * Block + 4;
+	const auto same_region_evict_peer = region0 + 4 * Block + 4;
+	const auto same_region_deferred_peer = region0 + 5 * Block;
+	const auto label3 = region0 + 6 * Block + 4;
+	const auto other_region_peer = region1 + Block + 4;
+	const auto done1_addr = region1 + 2 * Block;
+	const auto done2_addr = region1 + 2 * Block + 0x10;
+	const auto done3_addr = region1 + 2 * Block + 0x20;
+	const auto* done1 = reinterpret_cast<volatile uint32_t*>(done1_addr);
+	const auto* done2 = reinterpret_cast<volatile uint32_t*>(done2_addr);
+	const auto* done3 = reinterpret_cast<volatile uint32_t*>(done3_addr);
+
+	const auto low = [](uint64_t value) { return static_cast<uint32_t>(value); };
+	const auto high = [](uint64_t value) { return static_cast<uint32_t>(value >> 32u); };
+	const std::array<uint32_t, 12> wait1_cmd {
+	    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), MemEqual, low(label1), high(label1), TargetVal, UINT32_MAX, 0,
+	    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(done1_addr), high(done1_addr), Done1,
+	};
+	const std::array<uint32_t, 12> wait2_cmd {
+	    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), MemEqual, low(label2), high(label2), TargetVal, UINT32_MAX, 0,
+	    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(done2_addr), high(done2_addr), Done2,
+	};
+	const std::array<uint32_t, 12> wait3_cmd {
+	    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), MemEqual, low(label3), high(label3), TargetVal, UINT32_MAX, 0,
+	    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(done3_addr), high(done3_addr), Done3,
+	};
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		Require(renderer.MapMemory(raw, Mapped), "could not register guest test memory");
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		auto& scheduler = renderer.GetCommandScheduler();
+		auto& buffers = renderer.GetBufferCache();
+		const auto read_word = [&](const volatile uint32_t* ptr) {
+			std::optional<uint32_t> value;
+			const auto address = reinterpret_cast<uint64_t>(ptr);
+			gpu.SendUrgentCommandSync([&] {
+				if (!scheduler.HasPendingGuestOperations(address, sizeof(*ptr)) &&
+				    buffers.NoGpuBytesNow(address, sizeof(*ptr))) {
+					value = static_cast<uint32_t>(*ptr);
+				}
+			}, false);
+			return value;
+		};
+		const auto wait_word = [&](const volatile uint32_t* ptr, uint32_t expected) {
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			for (;;) {
+				if (read_word(ptr) == expected) return true;
+				if (std::chrono::steady_clock::now() >= deadline) return false;
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		};
+		const auto wait_compare_submits = [&](uint64_t target) {
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			while (gpu.LabelCompareSubmits() < target && std::chrono::steady_clock::now() < deadline) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			return gpu.LabelCompareSubmits() >= target;
+		};
+		const auto mark_dirty = [&](uint64_t addr, uint32_t value) {
+			gpu.SendCommandSync([&] {
+				(void)buffers.ObtainRange(addr, 64, true, true);
+				buffers.FillBuffer(addr, 4, value, false);
+				scheduler.Flush();
+			});
+		};
+		const auto unblock_label = [&](uint64_t addr, uint32_t value) {
+			buffers.InvalidateMemory(addr, 4, true);
+			*reinterpret_cast<volatile uint32_t*>(addr) = value;
+		};
+
+		const std::array<uint32_t, 1> init_nop {0x80000000u};
+		gpu.Submit(init_nop);
+		gpu.WaitForIdle();
+
+		gpu.SendCommandSync([&] {
+			(void)buffers.ObtainRange(same_region_cpu_peer, 64, false, false);
+			(void)buffers.ObtainRange(same_region_evict_peer, 64, false, false);
+			scheduler.Flush();
+		});
+		gpu.WaitForIdle();
+
+		mark_dirty(label1, InitialVal);
+		auto base_cmp = gpu.LabelCompareSubmits();
+		gpu.Submit(wait1_cmd);
+		if (!wait_compare_submits(base_cmp + 1)) {
+			failure = "narrow-epoch wait1 did not submit initial CompareWaitLabel";
+		} else {
+			const auto reg_before = buffers.RegistrationEpoch();
+			const auto region_reg_before = buffers.RegionRegistrationEpoch(label1);
+			const auto cpu_mod_before = buffers.CpuModificationEpoch(label1, 4);
+			const auto range_before = buffers.RangeCpuModificationEpoch(label1, 4);
+			gpu.SendCommandSync([&] {
+				(void)buffers.ObtainRange(other_region_peer, 64, true, true);
+				buffers.FillBuffer(other_region_peer, 4, UnrelatedVal, false);
+				scheduler.Flush();
+				BufferCacheTestAccess::EvictBlock(buffers, other_region_peer);
+				buffers.InvalidateMemory(same_region_cpu_peer, 4, true);
+				*reinterpret_cast<volatile uint32_t*>(same_region_cpu_peer) = UnrelatedVal;
+			});
+			std::this_thread::sleep_for(std::chrono::milliseconds(25));
+			gpu.SendCommandSync([&] {});
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			if (buffers.RegistrationEpoch() <= reg_before) {
+				failure = "other-region eviction did not advance global RegistrationEpoch";
+			} else if (buffers.RegionRegistrationEpoch(label1) != region_reg_before) {
+				failure = "other-region eviction unexpectedly changed label1 RegionRegistrationEpoch";
+			} else if (buffers.CpuModificationEpoch(label1, 4) <= cpu_mod_before) {
+				failure = "sibling-page CPU write did not advance CpuModificationEpoch";
+			} else if (buffers.RangeCpuModificationEpoch(label1, 4) != range_before) {
+				failure = "sibling-page CPU write unexpectedly changed RangeCpuModificationEpoch";
+			} else if (read_word(done1) != 0) {
+				failure = "unrelated region eviction or sibling CPU write unblocked wait1";
+			} else if (gpu.LabelCompareSubmits() != base_cmp + 1) {
+				failure = "unrelated region eviction or sibling CPU write re-triggered CompareWaitLabel";
+			}
+
+			if (failure == nullptr) {
+				const auto cmp_before = gpu.LabelCompareSubmits();
+				const auto deferred_range_before = buffers.RangeCpuModificationEpoch(label1, 4);
+				bool completed_window = false;
+				if (!gpu.HoldSubmissions(1000)) {
+					failure = "could not hold submissions for deferred reprotection window";
+				} else {
+					completed_window = BufferCacheTestAccess::CompleteDeferredProtectionWindow(
+					    buffers, same_region_deferred_peer, Page);
+					gpu.ReleaseSubmissions();
+				}
+				if (failure == nullptr && !completed_window) {
+					failure = "deferred reprotection window did not observe pending protection and complete";
+				} else if (failure == nullptr &&
+				           (buffers.RangeCpuModificationEpoch(label1, 4) <= deferred_range_before ||
+				            buffers.IsRegionCpuDirty(label1, 4) ||
+				            buffers.DeferredProtectionPending(label1))) {
+					failure = "completed deferred reprotection window did not leave clean page with bumped RangeCpuModificationEpoch";
+				} else if (failure == nullptr && !wait_compare_submits(cmp_before + 1)) {
+					failure = "deferred reprotection completing between polls did not invalidate cached compare";
+				}
+			}
+
+			if (failure == nullptr) {
+				gpu.SendCommandSync([&] {});
+				const auto cmp_before = gpu.LabelCompareSubmits();
+				const auto host_write_before = buffers.RangeCpuModificationEpoch(label1, 4);
+				buffers.NoteHostWrite(label1, 4);
+				if (buffers.RangeCpuModificationEpoch(label1, 4) <= host_write_before ||
+				    buffers.IsRegionCpuDirty(label1, 4)) {
+					failure = "NoteHostWrite did not advance RangeCpuModificationEpoch without marking label CPU-dirty";
+				} else if (!wait_compare_submits(cmp_before + 1)) {
+					failure = "NoteHostWrite without InvalidateMemory did not invalidate cached compare";
+				}
+			}
+
+			if (failure == nullptr) {
+				gpu.SendCommandSync([&] {});
+				const auto cmp_before = gpu.LabelCompareSubmits();
+				const auto same_reg_before = buffers.RegionRegistrationEpoch(label1);
+				const auto same_range_before = buffers.RangeCpuModificationEpoch(label1, 4);
+				gpu.SendCommandSync([&] {
+					BufferCacheTestAccess::EvictBlock(buffers, same_region_evict_peer);
+				});
+				if (buffers.RegionRegistrationEpoch(label1) <= same_reg_before) {
+					failure = "same-region eviction did not advance label1 RegionRegistrationEpoch";
+				} else if (buffers.RangeCpuModificationEpoch(label1, 4) != same_range_before ||
+				           buffers.IsRegionCpuDirty(label1, 4)) {
+					failure = "same-region sibling eviction unexpectedly dirtied label1 or bumped RangeCpuModificationEpoch";
+				} else if (!wait_compare_submits(cmp_before + 1)) {
+					failure = "same-region registration epoch bump did not invalidate cached compare";
+				}
+			}
+
+			if (failure == nullptr) {
+				gpu.SendCommandSync([&] {});
+				const auto cmp_before = gpu.LabelCompareSubmits();
+				gpu.SendCommandSync([&] {
+					buffers.FillBuffer(label1, 4, TargetVal, false);
+					scheduler.Flush();
+				});
+				if (!wait_word(done1, Done1) || gpu.LabelCompareSubmits() != cmp_before + 1) {
+					failure = "same-label GPU write did not wake wait1 with one CompareWaitLabel";
+				}
+			}
+		}
+		if (failure != nullptr) {
+			unblock_label(label1, TargetVal);
+		}
+		gpu.WaitForIdle();
+
+		if (failure == nullptr) {
+			mark_dirty(label2, InitialVal);
+			base_cmp = gpu.LabelCompareSubmits();
+			gpu.Submit(wait2_cmd);
+			if (!wait_compare_submits(base_cmp + 1)) {
+				failure = "narrow-epoch wait2 did not submit initial CompareWaitLabel";
+			} else if (!gpu.HoldSubmissions(1000)) {
+				failure = "could not hold submissions for same-label CPU write";
+			} else {
+				buffers.InvalidateMemory(label2, 4, true);
+				*reinterpret_cast<volatile uint32_t*>(label2) = TargetVal;
+				gpu.ReleaseSubmissions();
+				if (!wait_word(done2, Done2) || gpu.LabelCompareSubmits() != base_cmp + 1) {
+					failure = "same-label CPU write did not wake wait2 cleanly";
+				}
+			}
+			if (failure != nullptr) {
+				unblock_label(label2, TargetVal);
+			}
+		}
+		gpu.WaitForIdle();
+
+		if (failure == nullptr) {
+			*reinterpret_cast<volatile uint32_t*>(label3) = InitialVal;
+			gpu.SendCommandSync([&] {
+				(void)buffers.ObtainRange(label3, 64, false, false);
+				scheduler.Flush();
+			});
+			gpu.WaitForIdle();
+			{
+				BufferCacheTestAccess::ScopedMainQueueInFlight inflight(
+				    buffers, label3, label3 + 4, scheduler.CurrentTick() + 1);
+				base_cmp = gpu.LabelCompareSubmits();
+				gpu.Submit(wait3_cmd);
+				if (!wait_compare_submits(base_cmp + 1)) {
+					failure = "narrow-epoch wait3 did not submit initial CompareWaitLabel";
+				} else if (read_word(done3) != 0) {
+					failure = "narrow-epoch wait3 passed before CPU write and upload";
+				} else {
+					bool heap_uploaded = false;
+					bool clean_after_upload = false;
+					bool no_deferred_after_upload = false;
+					bool host_epoch_unchanged = false;
+					bool range_epoch_bumped = false;
+					bool gpu_dirty_preserved = false;
+					gpu.SendCommandSync([&] {
+						const auto host_before = BufferCacheTestAccess::HostWriteEpoch(buffers, label3);
+						const auto range_before = buffers.RangeCpuModificationEpoch(label3, 4);
+						buffers.InvalidateMemory(label3, 4, true);
+						*reinterpret_cast<volatile uint32_t*>(label3) = TargetVal;
+						buffers.UploadHeapTable(label3, 4, [&](uint64_t, std::span<const uint8_t>) {
+							heap_uploaded = true;
+						});
+						scheduler.Flush();
+						clean_after_upload = !buffers.IsRegionCpuDirty(label3, 4);
+						no_deferred_after_upload = !buffers.DeferredProtectionPending(label3);
+						host_epoch_unchanged = BufferCacheTestAccess::HostWriteEpoch(buffers, label3) == host_before;
+						range_epoch_bumped = buffers.RangeCpuModificationEpoch(label3, 4) > range_before;
+						gpu_dirty_preserved = buffers.HasGpuDirtyBytes(label3, 4);
+					});
+					if (!heap_uploaded || !clean_after_upload || !no_deferred_after_upload) {
+						failure = "UploadHeapTable did not upload and immediately clean the CPU-dirty label page";
+					} else if (!host_epoch_unchanged || !range_epoch_bumped || !gpu_dirty_preserved) {
+						failure = "CPU dirty + UploadHeapTable did not advance RangeCpuModificationEpoch independently of HostWriteEpoch";
+					} else if (!wait_word(done3, Done3) || gpu.LabelCompareSubmits() != base_cmp + 2) {
+						failure = "CPU dirty + UploadHeapTable between polls did not invalidate cached compare and wake wait3";
+					}
+				}
+				if (failure != nullptr) {
+					unblock_label(label3, TargetVal);
+				}
+			}
+		}
+
+		gpu.WaitForIdle();
+		gpu.SendCommandSync([&] {
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, raw, Mapped);
+		});
+		renderer.UnmapMemory(raw, Mapped);
+		gpu.WaitForIdle();
+		renderer.ShutdownGpu();
+	}
+
+	Require(sceKernelMunmap(raw, Mapped) == 0, "could not unmap narrow compare-wait epoch test memory");
+	return failure;
+}
+
 }
 
 extern "C" int RunKytyCrossQueueLabelOrderTest(bool buffer_write_coverage) {
@@ -727,7 +1052,8 @@ extern "C" int RunKytyCrossQueueLabelOrderTest(bool buffer_write_coverage) {
 	}
 	return RunProbe("kyty_shim_cross_queue_label_order", [](GraphicContext& graphics) -> const char* {
 		if (const auto* failure = ProbeCrossQueueLabelOrder(graphics)) return failure;
-		return ProbeOcclusionDeferredWriteOrder(graphics);
+		if (const auto* failure = ProbeOcclusionDeferredWriteOrder(graphics)) return failure;
+		return ProbeNarrowCompareWaitEpochs(graphics);
 	});
 }
 

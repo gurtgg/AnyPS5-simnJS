@@ -341,6 +341,22 @@ public:
 		}
 		return sum;
 	}
+	[[nodiscard]] uint64_t RangeCpuModificationEpoch(uint64_t vaddr, uint64_t size) const {
+		if (size == 0 || !GuestRange {vaddr, size}.Valid()) return 0;
+		constexpr uint64_t MaxRegions = 64;
+		const uint64_t     first      = vaddr / TRACKER_REGION_SIZE;
+		const uint64_t     last       = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+		if (last - first >= MaxRegions) return 0;
+		uint64_t sum = 0;
+		for (uint64_t region = first; region <= last; ++region) {
+			const uint64_t begin = std::max(vaddr, region * TRACKER_REGION_SIZE);
+			const uint64_t end   = std::min(vaddr + size, (region + 1) * TRACKER_REGION_SIZE);
+			const uint64_t epoch = m_memory_tracker.RangeCpuModificationEpoch(begin, end - begin);
+			if (epoch == 0) return 0;
+			sum += epoch;
+		}
+		return sum;
+	}
 	void NoteHostWrite(uint64_t vaddr, uint64_t size) { m_memory_tracker.NoteHostWrite(vaddr, size); }
 	[[nodiscard]] bool IsRegionCpuDirty(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsRegionCpuModified(vaddr, size); }
 	void               RunGarbageCollector();

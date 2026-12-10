@@ -213,6 +213,15 @@ public:
 		return m_cpu_dirty_epoch.load(std::memory_order_acquire) + m_gpu_clean_epoch.load(std::memory_order_acquire) +
 		       m_host_write_epoch.load(std::memory_order_acquire);
 	}
+	[[nodiscard]] uint64_t RangeCpuModificationEpoch(uint64_t offset, uint64_t size) const {
+		if (m_deferred_protects.load(std::memory_order_acquire) != 0) return 0;
+		const auto [start, end] = GetPageRange(offset, size);
+		uint64_t sum = m_host_write_epoch.load(std::memory_order_acquire) + 1;
+		for (auto page = start; page < end; ++page) {
+			sum += m_page_cpu_dirty_epoch[page].load(std::memory_order_acquire);
+		}
+		return sum;
+	}
 	void BeginDeferredProtection() noexcept { m_deferred_protects.fetch_add(1, std::memory_order_acq_rel); }
 	[[nodiscard]] bool DeferredProtectionPending() const noexcept {
 		return m_deferred_protects.load(std::memory_order_acquire) != 0;
@@ -357,6 +366,9 @@ public:
 		for (auto& consumer: m_cpu_written) {
 			consumer.SetAtomic(written);
 		}
+		for (const auto [begin, finish]: written) {
+			AdvancePageCpuDirtyEpoch(begin, finish);
+		}
 		NoteGuestWriteFault(offset);
 		m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -396,6 +408,9 @@ public:
 				NoteOpenedUpload(nullptr, changed);
 			}
 			m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
+			if constexpr (enable) {
+				AdvancePageCpuDirtyEpoch(start, end);
+			}
 			UpdateProtection<!enable, false>(changed);
 		} else {
 			if constexpr (!enable) {
@@ -430,6 +445,7 @@ public:
 		m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 		m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
+		AdvancePageCpuDirtyEpoch(c_start, c_end);
 		if (!gpu_changed.None() && !cpu_changed.None()) {
 			m_page_manager.UntrackReadAndWriteForRegion(m_cpu_addr, gpu_changed, cpu_changed);
 		} else if (!gpu_changed.None()) {
@@ -662,6 +678,14 @@ public:
 	TrackingSpinLock lock {SpinLockClass::Tracker};
 
 private:
+	friend struct BufferCacheTestAccess;
+
+	void AdvancePageCpuDirtyEpoch(size_t start, size_t end) noexcept {
+		for (auto page = start; page < end; ++page) {
+			m_page_cpu_dirty_epoch[page].fetch_add(1, std::memory_order_acq_rel);
+		}
+	}
+
 	uint32_t OpenBlockPages(size_t page, size_t first, size_t last) KYTY_REQUIRES(lock) {
 		RegionBits open(~m_gpu_dirty, first, last);
 		RegionBits noted(m_gpu_noted, first, last);
@@ -760,6 +784,7 @@ private:
 	std::atomic<BusyPages*>    m_busy_published {nullptr};
 	std::atomic<uint32_t>      m_kept_sync {0};
 	std::atomic<uint64_t> m_host_write_epoch {0};
+	std::array<std::atomic<uint64_t>, TRACKER_REGION_PAGES> m_page_cpu_dirty_epoch {};
 	std::atomic<uint32_t> m_deferred_protects {0};
 
 	inline static std::atomic<uint64_t> s_cpu_dirty_epoch {0};
